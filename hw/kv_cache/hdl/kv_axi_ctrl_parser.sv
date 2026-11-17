@@ -1,19 +1,25 @@
 import lynxTypes::*;
+import kvDefs::*;
 
 module kv_ctrl_slave (
     input  logic        aclk,
     input  logic        aresetn,
     AXI4L.s             axi_ctrl,
+
     output logic        cmd_valid,
     output logic [2:0]  cmd_op,
-    output logic [63:0] cmd_key,
+    output logic [KEY_BITS-1:0] cmd_key,
+    output logic [VADDR_BITS-1:0] mem_addr,
+    output logic [63:0] mem_len,
+    output logic [PID_BITS-1:0] tid,
     input  logic [2:0]  status
+
 );
 
 /////////////////////////////////////
 //          CONSTANTS             //
 ///////////////////////////////////
-localparam integer N_REGS = 9;
+localparam integer N_REGS = 6;
 localparam integer ADDR_MSB = $clog2(N_REGS);
 localparam integer ADDR_LSB = $clog2(AXIL_DATA_BITS/8);
 localparam integer AXI_ADDR_BITS = ADDR_LSB + ADDR_MSB;
@@ -34,35 +40,34 @@ logic [1:0] axi_rresp;
 logic axi_rvalid;
 logic aw_en;
 
+logic [N_REGS-1:0][AXIL_DATA_BITS-1:0] registers;
+
 logic ctrl_reg_wren;
 assign ctrl_reg_wren = axi_wready && axi_ctrl.wvalid && axi_awready && axi_ctrl.awvalid;
 
 localparam integer REG_CTRL = 0;
 localparam integer REG_KEY = 1;
 localparam integer REG_STATUS = 2;
+localparam integer REG_HBM_ADDR = 3;
+localparam integer REG_HBM_LEN = 4;
+localparam integer REG_CTID = 5;
 
 
+// Write register
 always_ff @(posedge aclk) begin
     if (aresetn == 1'b0) begin
-        cmd_valid <= 1'b0;
-        cmd_op <= '0;
-        cmd_key <= '0;
+      registers <= 0;
+      cmd_valid <= 1'b0;
     end
     else begin
         cmd_valid <= 1'b0;
         if (ctrl_reg_wren) begin
-            case (axi_awaddr[ADDR_LSB+:ADDR_MSB])
-                REG_CTRL: begin
-                    cmd_valid <= 1'b1;
-                    cmd_op <= axi_ctrl.wdata[2:0];
-                end
-                REG_KEY: begin
-                    for (int i = 0; i < AXIL_DATA_BITS/8; ++i) begin
-                        if (axi_ctrl.wstrb[i]) cmd_key[i*8+:8] <= axi_ctrl.wdata[i*8+:8];
-                    end
-                end
-                default:;
-            endcase
+          if (axi_awaddr[ADDR_LSB+:ADDR_MSB] == REG_CTRL) cmd_valid <= 1'b1;
+          for (int i = 0; i < (AXIL_DATA_BITS/8); i++) begin
+            if(axi_ctrl.wstrb[i]) begin
+              registers[axi_awaddr[ADDR_LSB+:ADDR_MSB]][(i*8)+:8] <= axi_ctrl.wdata[(i*8)+:8];
+            end
+          end
         end
     end
 end
@@ -70,6 +75,7 @@ end
 logic ctrl_reg_rden;
 assign ctrl_reg_rden = axi_arready && axi_ctrl.arvalid && !axi_rvalid;
 
+// Read register
 always_ff @(posedge aclk) begin
     if (aresetn == 1'b0) begin axi_rdata <= '0; end
     else if (ctrl_reg_rden) begin
@@ -80,6 +86,14 @@ always_ff @(posedge aclk) begin
             default: ;
         endcase 
     end 
+end
+
+always_comb begin
+  cmd_op = registers[REG_CTRL][2:0];
+  cmd_key = registers[REG_KEY][KEY_BITS-1:0];
+  mem_addr = registers[REG_HBM_ADDR][VADDR_BITS-1:0];
+  mem_len = registers[REG_HBM_LEN][63:0];
+  tid = registers[REG_CTID][PID_BITS-1:0];
 end
 
 /////////////////////////////////////

@@ -1,17 +1,29 @@
 import lynxTypes::*;
+import kvDefs::*;
 
 module kv_cache (
     input  logic        aclk,
     input  logic        aresetn,
     input  logic        cmd_valid,
     input  logic [2:0]  cmd_op,
-    input  logic [63:0] cmd_key,
+    input  logic [KEY_BITS-1:0] cmd_key,
+    input  logic [VADDR_BITS-1:0] mem_addr,
+    input  logic [63:0] mem_len, // Ignored for now, we assume mem_len == 
+    input  logic [PID_BITS-1:0] tid,
     output logic [2:0]  status,
-    AXI4SR.s            s_axis,     // PUT: 16 beats in
-    AXI4SR.m            m_axis      // GET: 16 beats out
+
+    metaIntf.m sq_rd,
+    metaIntf.m sq_wr,
+    metaIntf.s cq_rd,
+    metaIntf.s cq_wr,
+
+    AXI4SR.s axis_host_recv,
+    AXI4SR.m axis_host_send,
+    AXI4SR.s axis_card_recv,
+    AXI4SR.m axis_card_send
 );
 
-localparam logic [2:0] OP_PUT = 1, OP_GET = 2, OP_EXISTS = 3, OP_REMOVE = 4;
+localparam logic [3:0] OP_PUT = 1, OP_GET = 2, OP_EXISTS = 3, OP_REMOVE = 4, OP_CLEAR = 5;
 localparam logic [2:0] ST_BUSY = 0, ST_OK = 1, ST_FULL = 2, ST_DATA = 3, ST_MISS = 4;
 
 localparam integer N_SLOTS = 128;
@@ -21,144 +33,254 @@ localparam integer VALUE_BYTES = 1024;
 localparam integer NUM_BEATS = VALUE_BYTES / 64;
 localparam integer BEAT_BITS = $clog2(NUM_BEATS);
 
+logic [KEY_BITS-1:0] key_C;
+logic [KV_CACHE_SETS_BITS-1:0] key_index;
 
-logic [63:0] keys[N_SLOTS];
-logic [N_SLOTS-1:0] valid;
 
-logic ram_en;
-logic [63:0] ram_we;
-logic [SLOT_BITS+BEAT_BITS-1:0] ram_addr;
-logic [511:0] ram_rd;
+logic clr_valid;
+logic index_ready;
 
-ram_sp_c #(.ADDR_BITS(SLOT_BITS + BEAT_BITS), .DATA_BITS(512)) inst_values (
-  .clk (aclk),
-  .a_en(ram_en),
-  .a_we(ram_we),
-  .a_addr(ram_addr),
-  .a_data_in(s_axis.tdata),
-  .a_data_out(ram_rd)
+logic index_lookup_ready;
+logic index_wr_ready;
+
+logic index_lookup_valid;
+logic [KV_CACHE_SETS_BITS-1:0] index_lookup_set;
+
+logic index_lookup_done;
+logic index_lookup_hit;
+logic [KV_CACHE_ASSOC_BITS-1:0] index_hit_assoc;
+logic index_has_free;
+logic [KV_CACHE_ASSOC_BITS-1:0] index_free_assoc;
+
+logic index_wr_valid;
+logic [KV_CACHE_SETS_BITS-1:0] index_wr_set;
+logic [KV_CACHE_ASSOC_BITS-1:0] index_wr_assoc;
+logic index_wr_entry_valid;
+logic [KEY_BITS-1:0] index_wr_key;
+
+kv_index #(
+  .N_ASSOC_BITS(KV_CACHE_ASSOC_BITS),
+  .N_SETS_BITS(KV_CACHE_SETS_BITS)
+) cache_ram_index (
+  .aclk (aclk),
+  .aresetn (aresetn),
+  .clr_valid (clr_valid),
+  .ready (index_ready),
+
+  .lookup_ready (index_lookup_ready),
+  .wr_ready (index_wr_ready),
+
+  // Lookup
+  .lookup_valid (index_lookup_valid),
+  .lookup_set (index_lookup_set),
+  .lookup_key (key_C),
+  .lookup_done (index_lookup_done),
+  .lookup_hit (index_lookup_hit),
+  .hit_assoc (index_hit_assoc),
+  .has_free (index_has_free),
+  .free_assoc (index_free_assoc),
+
+  // Write one way
+  .wr_valid (index_wr_valid),
+  .wr_set (index_wr_set),
+  .wr_assoc (index_wr_assoc),
+  .wr_entry_valid (index_wr_entry_valid),
+  .wr_key (index_wr_key)
 );
 
-logic hit;
-logic [SLOT_BITS-1 : 0] hit_slot;
-logic has_free;
-logic [SLOT_BITS-1:0] free_slot;
+logic store_valid;
+logic store_write;
+logic [VADDR_BITS-1:0] store_vaddr;
 
-always_comb begin
-  hit = 1'b0;
-  hit_slot = '0;
-  has_free = 1'b0;
-  free_slot = '0;
+logic store_ready;
+logic store_done;
 
-  for (integer i = 0; i < N_SLOTS; i++) begin
-    if (valid[i] && keys[i] == cmd_key) begin
-      hit = 1'b1;
-      hit_slot = i[SLOT_BITS-1:0];
-    end
-  end
-  for (integer i = 0; i < N_SLOTS; i++) begin
-    if (!valid[i]) begin
-      has_free = 1'b1;
-      free_slot = i[SLOT_BITS-1:0]; 
-      break;
-    end
-  end
-end
+kv_store #(
+  .PAYLOAD_LEN(VALUE_BYTES)
+) cache_hbm_store (
+  .aclk (aclk),
+  .aresetn (aresetn),
 
+  .valid (store_valid),
+  .ready (store_ready),
+  .write (store_write),
+  .done (store_done),
+  .vaddr (store_vaddr),
+  .tid (tid),
 
-typedef enum logic [1:0] {S_IDLE, S_PUT, S_GET_READ, S_GET_SEND} state_t;
+  .sq_rd,
+  .sq_wr,
+  .cq_rd,
+  .cq_wr,
+  .axis_host_recv,
+  .axis_host_send,
+  .axis_card_recv,
+  .axis_card_send
+);
+
+logic hash_in_valid;
+logic hash_out_valid;
+
+kv_hash #(
+  .OUT_BITS(KV_CACHE_SETS_BITS)
+) hashing (
+  .aclk,
+  .in_valid(hash_in_valid),
+  .in_data(key_C),
+  .out_data(key_index),
+  .out_valid(hash_out_valid)
+);
+
+typedef enum logic [3:0] {
+  S_IDLE,        // wait for cmd_valid from kv_ctrl_slave
+  S_HASH,        // kv_hash: in_valid pulse, wait out_valid -> set
+  S_LOOKUP,      // kv_index: lookup_valid pulse, wait lookup_done
+  S_DECIDE,      // choose the next step from op, hit and has_free
+  S_STORE,       // kv_store: one 1 KiB HBM read or write, wait done
+  S_INDEX_WR,    // kv_index: wr_valid pulse (1 cycle)
+  S_CLEAR,       // kv_index: clr_valid pulse
+  S_CLEAR_WAIT,  // wait ready
+  S_DONE         // write status, back to S_IDLE
+} state_t;
+
 state_t state = S_IDLE;
 
-localparam integer RAM_LATENCY = 2;
-
-logic [SLOT_BITS-1:0] slot;
-logic [BEAT_BITS-1:0] beat;
-logic [63:0] key_q;
-logic [1:0] wait_cnt;
-
-always_comb begin
-  ram_addr = {slot,beat};
-  ram_en = (state == S_PUT && s_axis.tvalid) || (state == S_GET_READ);
-  ram_we = (state == S_PUT) ? '1 : '0;
-
-  s_axis.tready = (state == S_PUT);
-
-  m_axis.tvalid = (state == S_GET_SEND);
-  m_axis.tdata = ram_rd;
-  m_axis.tkeep = '1;
-  m_axis.tlast = (beat == NUM_BEATS - 1);
-  m_axis.tid = '0;
-end
+`define KV_SLOT_VADDR(way) \
+  (mem_addr + VADDR_BITS'({key_index, way, {VALUE_BYTES_BITS{1'b0}}}))
 
 always_ff @(posedge aclk) begin
   if (aresetn == 1'b0) begin
     state <= S_IDLE;
     status <= ST_OK;
-    valid <= '0;
+    index_lookup_valid <= 1'b0;
+    hash_in_valid <= 1'b0;
+    index_wr_valid <= 1'b0;
+    store_valid <= 1'b0;
+    clr_valid <= 1'b0;
   end else begin
     case (state)
-      S_IDLE:
+      S_IDLE: begin
         if (cmd_valid) begin
-          case (cmd_op)
-            OP_EXISTS:
-              status <= hit ? ST_OK : ST_MISS;
-            OP_REMOVE: begin
-              if (hit) valid[hit_slot] <= '0;
-              status <= hit ? ST_OK : ST_MISS;
-            end
-            OP_PUT:
-              if (!hit && !has_free) begin
-                status <= ST_FULL;
-              end else begin
-                slot <= hit ? hit_slot : free_slot;
-                key_q <= cmd_key;
-                beat <= 0;
-                status <= ST_DATA;
-                state <= S_PUT;
-              end
-            OP_GET: begin
-              if (!hit) begin
-                status <= ST_MISS;
-              end else begin
-                slot <= hit_slot;
-                key_q <= cmd_key;
-                wait_cnt <= 0;
-                beat <= 0;
-                status <= ST_DATA;
-                state <= S_GET_READ;
-              end
-            end
-            default:;
-          endcase
-        end
-        S_PUT:begin
-        if (s_axis.tvalid) begin
-          beat <= beat + 1;
-          if (beat == NUM_BEATS - 1) begin
-            keys[slot] <= key_q;
-            valid[slot] <= 1'b1;
-            status <= ST_OK;
-            state <= S_IDLE;
-          end
-        end
-      end
-      S_GET_READ: begin
-        wait_cnt <= wait_cnt + 1;
-        if (wait_cnt == RAM_LATENCY - 1) state <= S_GET_SEND;
-      end
-      S_GET_SEND: begin
-        if (m_axis.tready) begin
-          if (beat == NUM_BEATS - 1) begin
-            status <= ST_OK;
-            state <= S_IDLE;
+          status <= ST_BUSY;
+          if (cmd_op == OP_CLEAR) begin
+            clr_valid <= 1'b1;
+            state <= S_CLEAR;
           end else begin
-            beat <= beat + 1;
-            wait_cnt <= 0;
-            state <= S_GET_READ;
+            key_C <= cmd_key;
+            state <= S_HASH;
           end
         end
       end
-      default:;
+      S_HASH: begin
+        hash_in_valid <= 1'b1;
+        if (hash_out_valid) begin
+          hash_in_valid <= 1'b0;
+          index_lookup_valid <= 1'b1;
+          index_lookup_set <= key_index;
+          state <= S_LOOKUP;
+        end
+      end
+      S_LOOKUP: begin
+        if (index_lookup_valid && index_lookup_ready) index_lookup_valid <= 1'b0;
+        if (index_lookup_done) state <= S_DECIDE;
+      end
+      S_DECIDE: begin
+        case (cmd_op) 
+          OP_EXISTS: begin
+            if (index_lookup_hit) status <= ST_OK;
+            else status <= ST_MISS;
+            state <= S_DONE;
+          end
+          OP_REMOVE: begin
+            if (!index_lookup_hit) begin
+              status <= ST_MISS;
+              state <= S_DONE;
+            end else begin
+              index_wr_set <= key_index;
+              index_wr_assoc <= index_hit_assoc;
+              index_wr_entry_valid <= 1'b0;
+              index_wr_key <= '0;
+              index_wr_valid <= 1'b1;
+              state <= S_INDEX_WR;
+            end 
+          end
+          OP_GET: begin
+            if (!index_lookup_hit) begin
+              status <= ST_MISS;
+              state <= S_DONE;
+            end else begin
+              store_write <= 1'b0;
+              index_wr_assoc <= index_hit_assoc;
+              store_vaddr <= `KV_SLOT_VADDR(index_hit_assoc);
+              store_valid <= 1'b1;
+              state <= S_STORE;
+            end
+          end
+          OP_PUT: begin
+            if (index_lookup_hit) begin
+              index_wr_assoc <= index_hit_assoc;
+              store_vaddr <= `KV_SLOT_VADDR(index_hit_assoc);
+              store_write <= 1'b1;
+              store_valid <= 1'b1;
+              state <= S_STORE;
+            end else if (index_has_free) begin
+              index_wr_assoc <= index_free_assoc;
+              store_vaddr <= `KV_SLOT_VADDR(index_free_assoc);
+              store_write <= 1'b1;
+              store_valid <= 1'b1;
+              state <= S_STORE;
+            end else begin
+              status <= ST_FULL;
+              state <= S_DONE;
+            end
+          end
+          default: begin
+            status <= ST_OK;
+            state <= S_DONE;
+          end
+        endcase
+      end
+      S_STORE: begin
+        if (store_valid && store_ready) begin
+          store_valid <= 1'b0;
+          status <= ST_DATA;
+        end
+        if (store_done) begin
+          if (store_write) begin
+            index_wr_set <= key_index;
+            index_wr_entry_valid <= 1'b1;
+            index_wr_key <= key_C;
+            index_wr_valid <= 1'b1;
+            state <= S_INDEX_WR;
+          end else begin
+            status <= ST_OK;
+            state <= S_DONE;
+          end
+        end
+      end
+      S_INDEX_WR: begin
+        if (index_wr_valid && index_wr_ready) begin
+          index_wr_valid <= 1'b0;
+          status <= ST_OK;
+          state  <= S_DONE;
+        end
+      end
+      S_CLEAR: begin
+        if (clr_valid && index_ready) begin
+          clr_valid <= 1'b0;
+          state <= S_CLEAR_WAIT;
+        end
+      end
+      S_CLEAR_WAIT: begin
+        if (index_ready) begin
+          status <= ST_OK;
+          state <= S_DONE;
+        end
+      end
+      S_DONE: begin
+        state <= S_IDLE;
+      end
+    default:;
     endcase
   end
 end

@@ -1,13 +1,31 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <bit>
 #include <random>
 #include <unordered_map>
+#include <vector>
 
 #include "kv_cache.hpp"
 
 using Value = std::array<std::byte, kValueBytes>;
-static constexpr size_t kSlots = 128; // must match N_SLOTS in kv_cache.sv
+
+// Must match kvDefs (KV_CACHE_ASSOC) and kv_hash (MULT, top bits)
+static constexpr size_t kAssoc = 32;
+static constexpr size_t kSets = kMaxEntries / kAssoc;
+static constexpr unsigned kSetBits = std::countr_zero(kSets);
+static constexpr uint64_t kMult = 0x9E3779B97F4A7C15ull;
+
+static size_t setOf(Key k) { return (k * kMult) >> (64 - kSetBits); }
+
+// First n keys (from 0 upward) whose set is in [0, nSets)
+static std::vector<Key> keysInSets(size_t nSets, size_t n) {
+  std::vector<Key> keys;
+  for (Key k = 0; keys.size() < n; ++k)
+    if (setOf(k) < nSets)
+      keys.push_back(k);
+  return keys;
+}
 
 static Value makeValue(Key key, uint32_t version) {
   Value v;
@@ -25,10 +43,18 @@ class KvCacheTest : public ::testing::Test {
 protected:
   std::unordered_map<Key, Value> model;
 
+  bool setFull(Key k) const {
+    size_t n = 0;
+    for (auto &[kk, v] : model)
+      if (setOf(kk) == setOf(k))
+        ++n;
+    return n >= kAssoc;
+  }
+
   // Each helper runs the operation on the hardware and checks it against the
   // model
   void put(Key k, const Value &v) {
-    bool expected = model.contains(k) || model.size() < kSlots;
+    bool expected = model.contains(k) || !setFull(k);
     ASSERT_EQ(cache().put(k, v), expected) << "put key " << k;
     if (expected)
       model[k] = v;
@@ -48,19 +74,35 @@ protected:
     model.erase(k);
   }
 
+  void runRandom(const std::vector<Key> &pool, uint32_t steps) {
+    std::mt19937_64 rng{12345};
+    std::uniform_int_distribution<size_t> pick{0, pool.size() - 1};
+    std::uniform_int_distribution<int> op{0, 3};
+    for (uint32_t i = 0; i < steps; ++i) {
+      Key k = pool[pick(rng)];
+      switch (op(rng)) {
+      case 0:
+        put(k, makeValue(k, i));
+        break;
+      case 1:
+        get(k);
+        break;
+      case 2:
+        exists(k);
+        break;
+      case 3:
+        remove(k);
+        break;
+      }
+      if (HasFatalFailure())
+        FAIL() << "step " << i;
+    }
+  }
+
   void TearDown() override { // leave the table empty for the next test
-    for (auto &[k, v] : model)
-      cache().remove(k);
+    cache().clear();
   }
 };
-
-TEST(KvCacheLeftover, ScanBeforeTests) {
-  for (Key k = 0; k <= 2 * kSlots; ++k)
-    if (cache().exists(k))
-      std::printf("leftover %lu\n", k);
-  if (cache().exists(1000))
-    std::printf("leftover 1000\n");
-}
 
 TEST_F(KvCacheTest, EmptyTableMisses) {
   exists(1);
@@ -81,39 +123,37 @@ TEST_F(KvCacheTest, OverwriteReplacesValue) {
   get(7);
 }
 
-TEST_F(KvCacheTest, FillEverySlotAndReadBack) {
-  for (Key k = 0; k < kSlots; ++k)
-    put(k, makeValue(k, 0));
-  put(1000, makeValue(1000, 0)); // model expects Full
-  for (Key k = 0; k < kSlots; ++k)
-    get(k);
-  remove(5);
-  put(1000, makeValue(1000, 0)); // freed slot is reused
-  get(1000);
-  get(5);
+TEST_F(KvCacheTest, ClearEmptiesTable) {
+  put(1, makeValue(1, 0));
+  put(2, makeValue(2, 0));
+  ASSERT_TRUE(cache().clear());
+  model.clear();
+  exists(1);
+  exists(2);
+  get(1);
+}
+
+TEST_F(KvCacheTest, FillOneSet) {
+  auto keys = keysInSets(1, kAssoc + 1); // all in set 0
+  for (size_t i = 0; i < kAssoc; ++i)
+    put(keys[i], makeValue(keys[i], 0));
+  put(keys[kAssoc], makeValue(keys[kAssoc], 0)); // model expects Full
+  for (size_t i = 0; i < kAssoc; ++i)
+    get(keys[i]);
+  remove(keys[5]);
+  put(keys[kAssoc], makeValue(keys[kAssoc], 0)); // freed way is reused
+  get(keys[kAssoc]);
+  get(keys[5]);
 }
 
 TEST_F(KvCacheTest, RandomAgainstModel) {
-  std::mt19937_64 rng{12345};
-  std::uniform_int_distribution<Key> key{0, 2 * kSlots};
-  std::uniform_int_distribution<int> op{0, 3};
-  for (uint32_t i = 0; i < 2000; ++i) {
-    Key k = key(rng);
-    switch (op(rng)) {
-    case 0:
-      put(k, makeValue(k, i));
-      break;
-    case 1:
-      get(k);
-      break;
-    case 2:
-      exists(k);
-      break;
-    case 3:
-      remove(k);
-      break;
-    }
-    if (HasFatalFailure())
-      FAIL() << "step " << i;
-  }
+  std::vector<Key> pool;
+  for (Key k = 0; k < 512; ++k)
+    pool.push_back(k);
+  runRandom(pool, 2000);
+}
+
+TEST_F(KvCacheTest, RandomFewSetsHitsFull) {
+  // 4 sets x 32 ways = 128 slots, 256 keys: sets fill up and PUTs return Full
+  runRandom(keysInSets(4, 256), 2000);
 }

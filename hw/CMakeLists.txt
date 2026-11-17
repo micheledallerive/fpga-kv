@@ -5,6 +5,7 @@ set(CYT_DIR ${CMAKE_SOURCE_DIR}/../submodules/Coyote/)
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${CYT_DIR}/cmake)
 find_package(CoyoteHW REQUIRED)
 
+set(EN_MEM 1)
 set(EN_STRM 1)
 set(N_REGIONS 1)
 
