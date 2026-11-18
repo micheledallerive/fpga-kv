@@ -15,6 +15,7 @@ static constexpr size_t kAssoc = 32;
 static constexpr size_t kSets = kMaxEntries / kAssoc;
 static constexpr unsigned kSetBits = std::countr_zero(kSets);
 static constexpr uint64_t kMult = 0x9E3779B97F4A7C15ull;
+static_assert(kAssoc == 32, "NRU bits are modelled as uint32_t");
 
 static size_t setOf(Key k) { return (k * kMult) >> (64 - kSetBits); }
 
@@ -39,39 +40,94 @@ static KvCache &cache() {
   return c;
 }
 
+struct Way {
+  bool valid = false;
+  Key key = 0;
+};
+
 class KvCacheTest : public ::testing::Test {
 protected:
-  std::unordered_map<Key, Value> model;
+  // Mirror of kv_index: ways and NRU bits per set; values of the valid keys
+  std::vector<std::array<Way, kAssoc>> ways =
+      std::vector<std::array<Way, kAssoc>>(kSets);
+  std::vector<uint32_t> nru = std::vector<uint32_t>(kSets, 0);
+  std::unordered_map<Key, Value> values;
 
-  bool setFull(Key k) const {
-    size_t n = 0;
-    for (auto &[kk, v] : model)
-      if (setOf(kk) == setOf(k))
-        ++n;
-    return n >= kAssoc;
+  void resetModel() {
+    ways.assign(kSets, {});
+    nru.assign(kSets, 0);
+    values.clear();
+  }
+
+  // kv_index nru_use with bit_value = 1
+  static uint32_t nruUse(uint32_t bits, int w) {
+    uint32_t used = bits | (1u << w);
+    return used == ~0u ? (1u << w) : used;
+  }
+
+  // Same scans as kv_index: the last matching way wins
+  int hitWay(size_t s, Key k) const {
+    int w = -1;
+    for (size_t i = 0; i < kAssoc; ++i)
+      if (ways[s][i].valid && ways[s][i].key == k)
+        w = i;
+    return w;
+  }
+  int freeWay(size_t s) const {
+    int w = -1;
+    for (size_t i = 0; i < kAssoc; ++i)
+      if (!ways[s][i].valid)
+        w = i;
+    return w;
+  }
+  int victimWay(size_t s) const {
+    int w = -1;
+    for (size_t i = 0; i < kAssoc; ++i)
+      if (!((nru[s] >> i) & 1u))
+        w = i;
+    return w;
   }
 
   // Each helper runs the operation on the hardware and checks it against the
   // model
   void put(Key k, const Value &v) {
-    bool expected = model.contains(k) || !setFull(k);
-    ASSERT_EQ(cache().put(k, v), expected) << "put key " << k;
-    if (expected)
-      model[k] = v;
+    size_t s = setOf(k);
+    int w = hitWay(s, k);
+    if (w < 0)
+      w = freeWay(s);
+    if (w < 0)
+      w = victimWay(s); // never -1: NRU bits are never all ones
+    ASSERT_TRUE(cache().put(k, v)) << "put key " << k;
+    if (ways[s][w].valid && ways[s][w].key != k)
+      values.erase(ways[s][w].key); // evicted
+    ways[s][w] = {true, k};
+    nru[s] = nruUse(nru[s], w); // touch on hit and write give the same bits
+    values[k] = v;
   }
   void get(Key k) {
+    size_t s = setOf(k);
+    int w = hitWay(s, k);
     Value out{};
     bool found = cache().get(k, out);
-    ASSERT_EQ(found, model.contains(k)) << "get key " << k;
-    if (found)
-      ASSERT_EQ(out, model[k]) << "value of key " << k;
+    ASSERT_EQ(found, w >= 0) << "get key " << k;
+    if (found) {
+      ASSERT_EQ(out, values[k]) << "value of key " << k;
+      nru[s] = nruUse(nru[s], w);
+    }
   }
   void exists(Key k) {
-    ASSERT_EQ(cache().exists(k), model.contains(k)) << "exists key " << k;
+    ASSERT_EQ(cache().exists(k), hitWay(setOf(k), k) >= 0)
+        << "exists key " << k;
   }
   void remove(Key k) {
-    ASSERT_EQ(cache().remove(k), model.contains(k)) << "remove key " << k;
-    model.erase(k);
+    size_t s = setOf(k);
+    int w = hitWay(s, k);
+    ASSERT_EQ(cache().remove(k), w >= 0) << "remove key " << k;
+    if (w >= 0) {
+      ways[s][w].valid = false;
+      nru[s] &= ~(1u << w);
+      values.erase(k);
+    }
   }
 
   void runRandom(const std::vector<Key> &pool, uint32_t steps) {
@@ -127,23 +183,39 @@ TEST_F(KvCacheTest, ClearEmptiesTable) {
   put(1, makeValue(1, 0));
   put(2, makeValue(2, 0));
   ASSERT_TRUE(cache().clear());
-  model.clear();
+  resetModel();
   exists(1);
   exists(2);
   get(1);
 }
 
-TEST_F(KvCacheTest, FillOneSet) {
+TEST_F(KvCacheTest, FreedWayReusedBeforeEviction) {
   auto keys = keysInSets(1, kAssoc + 1); // all in set 0
   for (size_t i = 0; i < kAssoc; ++i)
     put(keys[i], makeValue(keys[i], 0));
-  put(keys[kAssoc], makeValue(keys[kAssoc], 0)); // model expects Full
-  for (size_t i = 0; i < kAssoc; ++i)
-    get(keys[i]);
   remove(keys[5]);
-  put(keys[kAssoc], makeValue(keys[kAssoc], 0)); // freed way is reused
+  put(keys[kAssoc], makeValue(keys[kAssoc], 0)); // takes the freed way
+  for (size_t i = 0; i < kAssoc; ++i)
+    if (i != 5)
+      ASSERT_TRUE(cache().exists(keys[i])) << "key " << keys[i] << " evicted";
   get(keys[kAssoc]);
   get(keys[5]);
+}
+
+TEST_F(KvCacheTest, EvictionSparesRecentlyUsed) {
+  constexpr size_t kUsed = 4;
+  auto keys = keysInSets(1, kAssoc + kUsed); // all in set 0
+  for (size_t i = 0; i < kAssoc; ++i)
+    put(keys[i], makeValue(keys[i], 0));
+  for (size_t i = 0; i < kUsed; ++i)
+    get(keys[i]); // mark as used
+  for (size_t i = 0; i < kUsed; ++i)
+    put(keys[kAssoc + i], makeValue(keys[kAssoc + i], 0)); // evicts
+  for (size_t i = 0; i < kUsed; ++i)
+    ASSERT_TRUE(cache().exists(keys[i]))
+        << "used key " << keys[i] << " evicted";
+  for (Key k : keys)
+    get(k); // exact victims checked against the model
 }
 
 TEST_F(KvCacheTest, RandomAgainstModel) {
@@ -153,7 +225,7 @@ TEST_F(KvCacheTest, RandomAgainstModel) {
   runRandom(pool, 2000);
 }
 
-TEST_F(KvCacheTest, RandomFewSetsHitsFull) {
-  // 4 sets x 32 ways = 128 slots, 256 keys: sets fill up and PUTs return Full
+TEST_F(KvCacheTest, RandomFewSetsEvicts) {
+  // 4 sets x 32 ways = 128 slots, 256 keys: sets fill up and PUTs evict
   runRandom(keysInSets(4, 256), 2000);
 }

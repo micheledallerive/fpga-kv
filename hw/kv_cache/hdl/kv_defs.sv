@@ -38,6 +38,7 @@ package kvDefs;
   typedef struct packed {
     logic [KV_CACHE_SETS_BITS-1:0] set;
     kv_key_t key;
+    logic touch;
   } kv_index_lookup_req_t;
 
   typedef struct packed {
@@ -45,6 +46,8 @@ package kvDefs;
     logic [KV_CACHE_ASSOC_BITS-1:0] hit_assoc;
     logic has_free;
     logic [KV_CACHE_ASSOC_BITS-1:0] free_assoc;
+    // There is always an evictable set by NRU construction
+    logic [KV_CACHE_ASSOC_BITS-1:0] evict_assoc;
   } kv_index_lookup_rsp_t;
 
 endpackage

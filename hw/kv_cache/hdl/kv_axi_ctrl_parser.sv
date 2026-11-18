@@ -89,7 +89,7 @@ always_ff @(posedge aclk) begin
 end
 
 always_comb begin
-  cmd_op = registers[REG_CTRL][2:0];
+  cmd_op = kv_op_t'(registers[REG_CTRL][2:0]);
   cmd_key = registers[REG_KEY][KEY_BITS-1:0];
   mem_addr = registers[REG_HBM_ADDR][VADDR_BITS-1:0];
   mem_len = registers[REG_HBM_LEN][63:0];

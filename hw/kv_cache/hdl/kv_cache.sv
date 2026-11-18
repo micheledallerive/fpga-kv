@@ -38,6 +38,7 @@ always_comb begin
   index_lookup_rsp.ready = 1'b1;
   index_lookup_req.data.set = key_index;
   index_lookup_req.data.key = key_C;
+  index_lookup_req.data.touch = (cmd_op == OP_GET || cmd_op == OP_PUT);
   index_wr.data.set = key_index;
   index_wr.data.key = key_C;
 end
@@ -85,6 +86,11 @@ kv_store cache_hbm_store (
 
 logic hash_in_valid;
 logic hash_out_valid;
+
+logic [KV_CACHE_ASSOC_BITS-1:0] put_assoc;
+assign put_assoc = index_lookup_rsp.data.hit ? index_lookup_rsp.data.hit_assoc :
+                   index_lookup_rsp.data.has_free ? index_lookup_rsp.data.free_assoc :
+                   index_lookup_rsp.data.evict_assoc;
 
 kv_hash #(
   .OUT_BITS(KV_CACHE_SETS_BITS)
@@ -179,21 +185,11 @@ always_ff @(posedge aclk) begin
             end
           end
           OP_PUT: begin
-            if (index_lookup_rsp.data.hit || index_lookup_rsp.data.has_free) begin
-              if (index_lookup_rsp.data.hit) begin
-                index_wr.data.assoc <= index_lookup_rsp.data.hit_assoc;
-                store_vaddr <= `KV_SLOT_VADDR(index_lookup_rsp.data.hit_assoc);
-              end else begin
-                index_wr.data.assoc <= index_lookup_rsp.data.free_assoc;
-                store_vaddr <= `KV_SLOT_VADDR(index_lookup_rsp.data.free_assoc);
-              end
-              store_write <= 1'b1;
-              store_valid <= 1'b1;
-              state <= S_STORE;
-            end else begin
-              status <= ST_FULL;
-              state <= S_DONE;
-            end
+            index_wr.data.assoc <= put_assoc;
+            store_vaddr <= `KV_SLOT_VADDR(put_assoc);
+            store_write <= 1'b1;
+            store_valid <= 1'b1;
+            state <= S_STORE;
           end
           default: begin
             status <= ST_OK;

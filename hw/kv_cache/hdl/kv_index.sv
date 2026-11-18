@@ -28,12 +28,9 @@ localparam integer RAM_ADDR_BITS = KV_CACHE_SETS_BITS;
 localparam integer RAM_DATA_BITS = KV_INDEX_ENTRY_BITS;
 localparam integer RAM_LATENCY = 2;
 
-// We create a ram instance per associativity, each of size KV_CACHE_SETS
-
 logic ram_en;
 logic ram_we[KV_CACHE_ASSOC];
 logic [RAM_ADDR_BITS-1:0] ram_addr;
-
 kv_index_entry_t ram_input[KV_CACHE_ASSOC];
 kv_index_entry_t ram_output[KV_CACHE_ASSOC];
 
@@ -51,89 +48,192 @@ for (genvar i = 0; i < KV_CACHE_ASSOC; ++i) begin
   );
 end
 
-logic clearing;
-logic [RAM_ADDR_BITS-1:0] clearing_addr = 0;
+logic nru_en;
+logic nru_we;
+logic [RAM_ADDR_BITS-1:0] nru_addr;
+logic [KV_CACHE_ASSOC-1:0] nru_input;
+logic [KV_CACHE_ASSOC-1:0] nru_output;
 
-always_ff @(posedge aclk) begin
-  if (aresetn == 1'b0) begin
-    clearing <= 1'b0;
-    clearing_addr <= '0;
-  end else if (clr_valid && !clearing) begin
-    clearing <= 1'b1;
-    clearing_addr <= '0;
-  end else if (clearing) begin
-    clearing_addr <= clearing_addr + 1;
-    if (clearing_addr == KV_CACHE_SETS-1) clearing <= 1'b0;
-  end
+uram_sp_c #(
+  .ADDR_BITS(RAM_ADDR_BITS),
+  .DATA_BITS(1 * KV_CACHE_ASSOC)
+) uram_index_nru (
+  .clk (aclk),
+  .a_en (nru_en),
+  .a_we (nru_we),
+  .a_addr (nru_addr),
+  .a_data_in (nru_input),
+  .a_data_out (nru_output)
+);
+
+
+function automatic logic [KV_CACHE_ASSOC-1:0] nru_use(
+  input logic [KV_CACHE_ASSOC-1:0]      ref_bits,
+  input logic [KV_CACHE_ASSOC_BITS-1:0] way,
+  input logic bit_value
+);
+  if (bit_value) begin
+    logic [KV_CACHE_ASSOC-1:0] used;
+    used      = ref_bits;
+    used[way] = 1'b1;
+    return (used == '1) ? (KV_CACHE_ASSOC'(1) << way) : used;
+  end else return (ref_bits & ~(KV_CACHE_ASSOC'(1) << way));
+endfunction
+
+typedef enum logic [2:0] { S_IDLE, S_READ, S_WRITE, S_TOUCH, S_CLEAR } state_t;
+state_t state = S_IDLE;
+
+always_comb begin
+  ready = state == S_IDLE;
+  lookup_req.ready = state == S_IDLE;
+  wr.ready = state == S_IDLE && !lookup_req.valid;
 end
 
-logic read_waiting = 1'b0;
+// READ state
+kv_index_lookup_req_t read_request_C;
 logic [1:0] wait_cnt = '0;
-logic [63:0] key_C;
 
-always_comb begin 
-  ready = !clearing;
-  lookup_req.ready = !read_waiting && !clearing;
-  wr.ready = !clearing && !(lookup_req.valid && lookup_req.ready);
+// WRITE state
+kv_index_wr_t wr_request_C;
+
+// TOUCH state
+logic [KV_CACHE_ASSOC-1:0] nru_read_value_C;
+logic [RAM_ADDR_BITS-1:0] nru_set_C;
+logic [KV_CACHE_ASSOC_BITS-1:0] nru_assoc_C;
+logic nru_bit_value;
+
+// CLEAR state
+logic [RAM_ADDR_BITS-1:0] clr_addr;
+
+always_comb begin
+  ram_en = 1'b0;
+  for (int i = 0; i < KV_CACHE_ASSOC; ++i) begin
+    ram_we[i] = '0;
+    ram_input[i] = '0;
+  end
+  ram_addr = '0;
+
+  nru_en = 1'b0;
+  nru_we = 1'b0;
+  nru_addr = nru_set_C;
+  nru_input = 1'b0;
+
+  case (state)
+    S_READ: begin
+      ram_en = 1'b1;
+      for (int i = 0; i < KV_CACHE_ASSOC; ++i) ram_we[i] = '0;
+      ram_addr = read_request_C.set;
+
+      nru_en = 1'b1;
+      nru_we = 1'b0;
+    end
+    S_TOUCH: begin
+      nru_en = 1'b1;
+      nru_we = 1'b1;
+      nru_input = nru_use(nru_read_value_C, nru_assoc_C, nru_bit_value);
+    end
+    S_WRITE: begin
+      ram_en = 1'b1;
+      ram_we[wr_request_C.assoc] = 1'b1;
+      ram_addr = wr_request_C.set;
+      ram_input[wr_request_C.assoc].valid = wr_request_C.entry_valid;
+      ram_input[wr_request_C.assoc].key = wr_request_C.key;
+      
+      nru_en = 1'b1;
+      nru_we = 1'b0;
+    end
+    S_CLEAR: begin
+      ram_en = 1'b1;
+      for (int i = 0; i < KV_CACHE_ASSOC; ++i) begin
+        ram_we[i] = 1'b1;
+        ram_input[i] = '0;
+      end
+      ram_addr = clr_addr;
+
+      nru_en = 1'b1;
+      nru_we = 1'b1;
+      nru_input = '0;
+      nru_addr = clr_addr;
+    end
+    default:;
+  endcase
 end
 
 always_ff @(posedge aclk) begin
   if (aresetn == 1'b0) begin
-    read_waiting <= 1'b0;
-    wait_cnt <= '0;
-    key_C <= '0;
+    state <= S_IDLE;
     lookup_rsp.valid <= 1'b0;
   end else begin
     lookup_rsp.valid <= 1'b0;
-    if (lookup_req.valid && lookup_req.ready) begin
-      read_waiting <= 1'b1;
-      wait_cnt <= '0;
-      key_C <= lookup_req.data.key;
-    end else if (read_waiting) begin
-      if (wait_cnt == RAM_LATENCY - 1) begin
-        lookup_rsp.data.hit <= 1'b0;
-        lookup_rsp.data.has_free <= 1'b0;
-        for (int i = 0; i < KV_CACHE_ASSOC; ++i) begin
-          if (ram_output[i].valid && ram_output[i].key == key_C) begin
-            lookup_rsp.data.hit <= 1'b1;
-            lookup_rsp.data.hit_assoc <= i;
-          end
-          if (!ram_output[i].valid)begin
-            lookup_rsp.data.has_free <= 1'b1;
-            lookup_rsp.data.free_assoc <= i;
-          end
+    case (state)
+      S_IDLE: begin
+        wait_cnt <= '0;
+        if (lookup_req.valid && lookup_req.ready) begin
+          // accept new read request
+          // ...
+          read_request_C <= lookup_req.data;
+          nru_set_C <= lookup_req.data.set;
+          state <= S_READ;
         end
-        lookup_rsp.valid <= 1'b1;
-        read_waiting <= 1'b0;
-      end else wait_cnt <= wait_cnt + 1;
-    end
+        else if (wr.valid && wr.ready) begin
+          wr_request_C <= wr.data;
+          nru_set_C <= wr.data.set;
+          nru_assoc_C <= wr.data.assoc;
+          state <= S_WRITE;
+        end
+        else if (clr_valid) begin
+          clr_addr <= '0;
+          state <= S_CLEAR;
+        end
+      end
+      S_READ: begin
+        if (wait_cnt == RAM_LATENCY) begin
+          lookup_rsp.data.hit <= 1'b0;
+          lookup_rsp.data.has_free <= 1'b0;
+          state <= S_IDLE;
+
+          nru_read_value_C <= nru_output;
+          for (int i = 0; i < KV_CACHE_ASSOC; ++i) begin
+            if (ram_output[i].valid && ram_output[i].key == read_request_C.key) begin
+              lookup_rsp.data.hit <= 1'b1;
+              lookup_rsp.data.hit_assoc <= i;
+
+              nru_assoc_C <= i;
+              nru_bit_value <= 1'b1;
+              if (read_request_C.touch)
+                state <= S_TOUCH;
+              else
+                state <= S_IDLE;
+            end
+            if (!ram_output[i].valid)begin
+              lookup_rsp.data.has_free <= 1'b1;
+              lookup_rsp.data.free_assoc <= i;
+            end
+            if (!nru_output[i]) begin
+              lookup_rsp.data.evict_assoc <= i;
+            end
+          end
+          lookup_rsp.valid <= 1'b1;
+        end else wait_cnt <= wait_cnt + 1;
+      end
+      S_TOUCH: begin
+        state <= S_IDLE;
+      end
+      S_WRITE: begin
+        if (wait_cnt == RAM_LATENCY) begin
+          nru_read_value_C <= nru_output;
+          nru_bit_value <= wr_request_C.entry_valid;
+          state <= S_TOUCH;
+        end else wait_cnt <= wait_cnt + 1;
+      end
+      S_CLEAR: begin
+        if (clr_addr == 2**RAM_ADDR_BITS - 1) begin
+          state <= S_IDLE;
+        end else clr_addr <= clr_addr + 1;
+      end
+    endcase
   end
 end
 
-always_comb begin
-  ram_en = read_waiting;
-  ram_addr = '0;
-  for (int i = 0; i < KV_CACHE_ASSOC; ++i) begin
-    ram_we[i] = 1'b0;
-    ram_input[i] = 'b0;
-  end
-
-  if (clearing) begin
-    ram_en = 1'b1;
-    ram_addr = clearing_addr;
-    for (int i = 0; i < KV_CACHE_ASSOC; ++i) begin
-      ram_we[i] = 1'b1;
-    end
-  end else if (lookup_req.valid && lookup_req.ready) begin
-    ram_en = 1'b1;
-    ram_addr = lookup_req.data.set;
-  end else if (wr.valid && wr.ready) begin
-    ram_en = 1'b1;
-    ram_we[wr.data.assoc] = 1'b1;
-    ram_addr = wr.data.set;
-    ram_input[wr.data.assoc].valid = wr.data.entry_valid;
-    ram_input[wr.data.assoc].key = wr.data.key;
-  end
-end
 
 endmodule
