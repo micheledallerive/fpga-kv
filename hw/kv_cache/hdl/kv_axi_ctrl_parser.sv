@@ -7,12 +7,12 @@ module kv_ctrl_slave (
     AXI4L.s             axi_ctrl,
 
     output logic        cmd_valid,
-    output logic [2:0]  cmd_op,
-    output logic [KEY_BITS-1:0] cmd_key,
+    output kv_op_t  cmd_op,
+    output kv_key_t cmd_key,
     output logic [VADDR_BITS-1:0] mem_addr,
     output logic [63:0] mem_len,
     output logic [PID_BITS-1:0] tid,
-    input  logic [2:0]  status
+    input  kv_status_t  status
 
 );
 

@@ -9,7 +9,7 @@
 
 using Key = uint64_t;
 static inline constexpr size_t kValueBytes = 1'024;
-static inline constexpr size_t kMaxEntries = 1'024 * 128;
+static inline constexpr size_t kMaxEntries = 1'024 * 8;
 
 #define SET_CSR(thread, reg, value)                                            \
   do {                                                                         \

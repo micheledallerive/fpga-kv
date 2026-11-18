@@ -1,7 +1,7 @@
 import kvDefs::*;
 import lynxTypes::*;
 
-module kv_store #(parameter integer PAYLOAD_LEN) (
+module kv_store (
   input logic aclk,
   input logic aresetn,
 
@@ -24,7 +24,7 @@ module kv_store #(parameter integer PAYLOAD_LEN) (
   AXI4SR.m axis_card_send
 );
 
-localparam integer N_BEATS = PAYLOAD_LEN / 64;
+localparam integer N_BEATS = VALUE_BYTES / 64;
 localparam integer N_BEATS_BITS = $clog2(N_BEATS);
 
 logic [N_BEATS_BITS-1:0] wr_beat_cnt = 1'b0;
@@ -63,7 +63,7 @@ always_comb begin
   sq_wr.data.dest   = 0;
   sq_wr.data.pid    = tid;
   sq_wr.data.vaddr  = vaddr_C;
-  sq_wr.data.len    = PAYLOAD_LEN;
+  sq_wr.data.len    = VALUE_BYTES;
   sq_wr.data.last   = 1'b1;
   sq_wr.valid       = busy_C && write_C && !req_sent_C;
 
@@ -73,7 +73,7 @@ always_comb begin
   sq_rd.data.dest   = 0;
   sq_rd.data.pid    = tid;
   sq_rd.data.vaddr  = vaddr_C;
-  sq_rd.data.len    = PAYLOAD_LEN;
+  sq_rd.data.len    = VALUE_BYTES;
   sq_rd.data.last   = 1'b1;
   sq_rd.valid       = busy_C && !write_C && !req_sent_C;
 
