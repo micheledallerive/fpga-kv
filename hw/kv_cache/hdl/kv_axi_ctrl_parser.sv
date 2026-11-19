@@ -10,8 +10,9 @@ module kv_ctrl_slave (
     output kv_op_t  cmd_op,
     output kv_key_t cmd_key,
     output logic [VADDR_BITS-1:0] mem_addr,
-    output logic [63:0] mem_len,
     output logic [PID_BITS-1:0] tid,
+    output logic [BLOCK_BYTES_BITS-1:0] block_bytes,
+    output logic [KV_CACHE_MAX_SETS_BITS_BITS - 1:0] set_bits,
     input  kv_status_t  status
 
 );
@@ -19,7 +20,7 @@ module kv_ctrl_slave (
 /////////////////////////////////////
 //          CONSTANTS             //
 ///////////////////////////////////
-localparam integer N_REGS = 6;
+localparam integer N_REGS = 7;
 localparam integer ADDR_MSB = $clog2(N_REGS);
 localparam integer ADDR_LSB = $clog2(AXIL_DATA_BITS/8);
 localparam integer AXI_ADDR_BITS = ADDR_LSB + ADDR_MSB;
@@ -49,8 +50,9 @@ localparam integer REG_CTRL = 0;
 localparam integer REG_KEY = 1;
 localparam integer REG_STATUS = 2;
 localparam integer REG_HBM_ADDR = 3;
-localparam integer REG_HBM_LEN = 4;
-localparam integer REG_CTID = 5;
+localparam integer REG_CTID = 4;
+localparam integer REG_BLOCK_BYTES = 5;
+localparam integer REG_SET_BITS = 6;
 
 
 // Write register
@@ -92,8 +94,9 @@ always_comb begin
   cmd_op = kv_op_t'(registers[REG_CTRL][2:0]);
   cmd_key = registers[REG_KEY][KEY_BITS-1:0];
   mem_addr = registers[REG_HBM_ADDR][VADDR_BITS-1:0];
-  mem_len = registers[REG_HBM_LEN][63:0];
   tid = registers[REG_CTID][PID_BITS-1:0];
+  block_bytes = registers[REG_BLOCK_BYTES][BLOCK_BYTES_BITS-1:0];
+  set_bits = registers[REG_SET_BITS][KV_CACHE_MAX_SETS_BITS_BITS-1:0];
 end
 
 /////////////////////////////////////

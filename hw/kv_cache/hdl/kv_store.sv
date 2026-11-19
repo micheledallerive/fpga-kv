@@ -13,6 +13,8 @@ module kv_store (
   input logic [VADDR_BITS-1:0] vaddr,
   input logic [PID_BITS-1:0] tid,
 
+  input logic [BLOCK_BYTES_BITS-1:0] block_bytes,
+
   metaIntf.m sq_rd,
   metaIntf.m sq_wr,
   metaIntf.s cq_rd,
@@ -24,8 +26,10 @@ module kv_store (
   AXI4SR.m axis_card_send
 );
 
-localparam integer N_BEATS = VALUE_BYTES / 64;
-localparam integer N_BEATS_BITS = $clog2(N_BEATS);
+localparam integer N_BEATS_BITS = BLOCK_BYTES_BITS-6;
+
+logic [N_BEATS_BITS-1:0] n_beats;
+assign n_beats = N_BEATS_BITS'(block_bytes / 64);
 
 logic [N_BEATS_BITS-1:0] wr_beat_cnt = 1'b0;
 logic wr_active = 1'b0;
@@ -37,14 +41,14 @@ always_comb begin
   axis_card_send.tdata = axis_host_recv.tdata;
   axis_card_send.tkeep = axis_host_recv.tkeep;
   axis_card_send.tid = tid;
-  axis_card_send.tlast = (wr_beat_cnt == N_BEATS - 1);
+  axis_card_send.tlast = (wr_beat_cnt == n_beats - 1);
   axis_card_send.tvalid = axis_host_recv.tvalid && wr_active;
   axis_host_recv.tready = axis_card_send.tready && wr_active;
 
   axis_host_send.tdata = axis_card_recv.tdata;
   axis_host_send.tkeep = axis_card_recv.tkeep;
   axis_host_send.tid = tid;
-  axis_host_send.tlast = (rd_beat_cnt == N_BEATS - 1);
+  axis_host_send.tlast = (rd_beat_cnt == n_beats - 1);
   axis_host_send.tvalid = axis_card_recv.tvalid && rd_active;
   axis_card_recv.tready = axis_host_send.tready && rd_active;
 end
@@ -63,7 +67,7 @@ always_comb begin
   sq_wr.data.dest   = 0;
   sq_wr.data.pid    = tid;
   sq_wr.data.vaddr  = vaddr_C;
-  sq_wr.data.len    = VALUE_BYTES;
+  sq_wr.data.len    = block_bytes;
   sq_wr.data.last   = 1'b1;
   sq_wr.valid       = busy_C && write_C && !req_sent_C;
 
@@ -73,7 +77,7 @@ always_comb begin
   sq_rd.data.dest   = 0;
   sq_rd.data.pid    = tid;
   sq_rd.data.vaddr  = vaddr_C;
-  sq_rd.data.len    = VALUE_BYTES;
+  sq_rd.data.len    = block_bytes;
   sq_rd.data.last   = 1'b1;
   sq_rd.valid       = busy_C && !write_C && !req_sent_C;
 
@@ -105,12 +109,12 @@ always_ff @(posedge aclk) begin
       req_sent_C <= 1'b1;
     if (axis_card_send.tvalid && axis_card_send.tready) begin
       wr_beat_cnt <= wr_beat_cnt + 1;
-      if (wr_beat_cnt == N_BEATS - 1)
+      if (wr_beat_cnt == n_beats - 1)
         wr_active <= 1'b0;
     end
     if (axis_host_send.tvalid && axis_host_send.tready) begin
       rd_beat_cnt <= rd_beat_cnt + 1;
-      if (rd_beat_cnt == N_BEATS - 1)
+      if (rd_beat_cnt == n_beats - 1)
         rd_active <= 1'b0;
     end
     if ((write_C && cq_wr.valid && !cq_wr.data.host) || (!write_C && cq_rd.valid && !cq_rd.data.host))

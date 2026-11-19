@@ -8,7 +8,8 @@ module kv_cache (
     input  kv_op_t  cmd_op,
     input  kv_key_t cmd_key,
     input  logic [VADDR_BITS-1:0] mem_addr,
-    input  logic [63:0] mem_len, // Ignored for now, we assume mem_len == KV_CACHE_ENTRIES * VALUE_BYTES
+    input  logic [BLOCK_BYTES_BITS-1:0] block_bytes,
+    input  logic [KV_CACHE_MAX_SETS_BITS_BITS - 1:0] set_bits,
     input  logic [PID_BITS-1:0] tid,
     output kv_status_t  status,
 
@@ -24,8 +25,7 @@ module kv_cache (
 );
 
 kv_key_t key_C;
-logic [KV_CACHE_SETS_BITS-1:0] key_index;
-
+logic [KV_CACHE_MAX_SETS_BITS-1:0] key_index;
 
 logic clr_valid;
 logic index_ready;
@@ -74,6 +74,8 @@ kv_store cache_hbm_store (
   .vaddr (store_vaddr),
   .tid (tid),
 
+  .block_bytes (block_bytes),
+
   .sq_rd,
   .sq_wr,
   .cq_rd,
@@ -92,13 +94,12 @@ assign put_assoc = index_lookup_rsp.data.hit ? index_lookup_rsp.data.hit_assoc :
                    index_lookup_rsp.data.has_free ? index_lookup_rsp.data.free_assoc :
                    index_lookup_rsp.data.evict_assoc;
 
-kv_hash #(
-  .OUT_BITS(KV_CACHE_SETS_BITS)
-) hashing (
+kv_hash hashing (
   .aclk,
   .in_valid(hash_in_valid),
   .in_data(key_C),
   .out_data(key_index),
+  .out_bits(set_bits),
   .out_valid(hash_out_valid)
 );
 
@@ -117,7 +118,7 @@ typedef enum logic [3:0] {
 state_t state = S_IDLE;
 
 `define KV_SLOT_VADDR(way) \
-  (mem_addr + VADDR_BITS'({key_index, way, {VALUE_BYTES_BITS{1'b0}}}))
+  (mem_addr + VADDR_BITS'({key_index, way}) * VADDR_BITS'(block_bytes))
 
 always_ff @(posedge aclk) begin
   if (aresetn == 1'b0) begin

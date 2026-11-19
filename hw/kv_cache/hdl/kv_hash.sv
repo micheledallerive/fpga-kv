@@ -1,12 +1,11 @@
 import kvDefs::*;
 
-module kv_hash #(
-    parameter integer OUT_BITS
-) (
+module kv_hash (
     input logic in_valid,
     input logic aclk,
     input kv_key_t in_data,
-    output logic [OUT_BITS-1:0] out_data,
+    input logic [KV_CACHE_MAX_SETS_BITS_BITS-1:0] out_bits,
+    output logic [KV_CACHE_MAX_SETS_BITS-1:0] out_data,
     output logic out_valid
 );
 
@@ -24,7 +23,7 @@ always_ff @(posedge aclk) begin
   out_valid_C <= in_valid_C;
 end
 
-assign out_data  = out_data_C[63 -: OUT_BITS];
+assign out_data = KV_CACHE_MAX_SETS_BITS'(out_data_C >> (64 - out_bits));
 assign out_valid = out_valid_C;
 
 endmodule

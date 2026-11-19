@@ -7,9 +7,18 @@
 #include <stdexcept>
 #include <unistd.h>
 
+namespace {
+constexpr unsigned flog2(unsigned long long n) {
+  if (n == 0)
+    throw "flog2(0) is undefined";
+  return std::bit_width(n) - 1;
+}
+} // namespace
+
 using Key = uint64_t;
-static inline constexpr size_t kValueBytes = 1'024;
-static inline constexpr size_t kMaxEntries = 1'024 * 8;
+static inline constexpr size_t kAssoc = 32;
+static inline constexpr size_t kMaxCacheEntries = 1024 * 64;
+static inline constexpr size_t kMaxBlockBytesBits = 28;
 
 #define SET_CSR(thread, reg, value)                                            \
   do {                                                                         \
@@ -20,20 +29,24 @@ static inline constexpr size_t kMaxEntries = 1'024 * 8;
 
 class KvCache {
 private:
-  static inline constexpr size_t kEntryBytes = kValueBytes;
+  static inline constexpr size_t kMaxSets = kMaxCacheEntries / kAssoc;
+  static_assert(kMaxSets > 0);
+  static inline constexpr size_t kMaxSetsBits = flog2(kMaxSets);
 
   enum class Registers : uint32_t {
     Control = 0,
     Key,
     Status,
     HBMAddr,
-    HBMLen,
-    Ctid
+    Ctid,
+    BlockBytes,
+    SetBits
   };
   enum class Operations : uint32_t { Put = 1, Get, Exists, Remove, Clear };
   enum class Status : uint32_t { Busy = 0, Ok, Full, DataTransfer, Miss };
 
   mutable coyote::cThread thread_;
+  uint32_t blockBytes_;
   void *staging_;
   void *hmem_;
 
@@ -50,35 +63,58 @@ private:
     return s;
   }
 
-  std::pair<void *, size_t> initHBM(size_t maxEntries) const {
-    size_t allocBytes = maxEntries * kEntryBytes;
-
+  void *initHBM(size_t allocBytes) const {
     void *hMem = thread_.getMem({coyote::CoyoteAllocType::HPF, allocBytes});
     if (!hMem) {
       std::cerr << "Could not allocate memory; exiting..." << std::endl;
-      return {NULL, 0};
+      return NULL;
     }
 
     memset(hMem, 0, allocBytes);
-    coyote::syncSg hmem_sg = {.addr = (void *)((uintptr_t)hMem),
-                              .len = allocBytes};
-    thread_.invoke(coyote::CoyoteOper::LOCAL_OFFLOAD, hmem_sg);
-    return {hMem, allocBytes};
+    for (size_t off = 0; off < allocBytes; off += coyote::MAX_TRANSFER_SIZE) {
+      coyote::syncSg sg = {
+          .addr = static_cast<char *>(hMem) + off,
+          .len = std::min<size_t>(coyote::MAX_TRANSFER_SIZE, allocBytes - off)};
+      thread_.invoke(coyote::CoyoteOper::LOCAL_OFFLOAD, sg);
+    }
+    return hMem;
   }
 
 public:
-  explicit KvCache(int32_t vfid)
-      : thread_{vfid, getpid()},
-        staging_{thread_.getMem({coyote::CoyoteAllocType::REG, kValueBytes})},
+  explicit KvCache(int32_t vfid, size_t cacheBytes, uint32_t blockBytes)
+      : thread_{vfid, getpid()}, blockBytes_{blockBytes}, staging_{nullptr},
         hmem_{nullptr} {
-    const auto [addr, len] = initHBM(kMaxEntries);
-    if (addr == nullptr) {
+    if (blockBytes == 0 || blockBytes % 64 != 0 ||
+        blockBytes >= (1ULL << kMaxBlockBytesBits)) {
+      throw std::invalid_argument(
+          "Block bytes must be > 0, a multiple of 64 and fit in " +
+          std::to_string(kMaxBlockBytesBits) + " bits");
+    }
+
+    uint64_t sets = cacheBytes / (blockBytes * kAssoc);
+    if (sets == 0)
+      throw std::invalid_argument(
+          "HBM cannot fit a single set, increase cacheBytes");
+
+    int setBits = flog2(sets);
+    if (setBits > kMaxSetsBits)
+      setBits = kMaxSetsBits;
+
+    hmem_ = initHBM(cacheBytes);
+    if (hmem_ == nullptr) {
       throw std::runtime_error("Could not allocate HBM");
     }
-    hmem_ = addr;
-    SET_CSR(thread_, Registers::HBMAddr, reinterpret_cast<uintptr_t>(addr));
-    SET_CSR(thread_, Registers::HBMLen, len);
+    SET_CSR(thread_, Registers::HBMAddr, reinterpret_cast<uintptr_t>(hmem_));
     SET_CSR(thread_, Registers::Ctid, thread_.getCtid());
+
+    staging_ = thread_.getMem({coyote::CoyoteAllocType::REG, blockBytes});
+    if (staging_ == nullptr) {
+      throw std::runtime_error("Could not allocate staging memory");
+    }
+    SET_CSR(thread_, Registers::BlockBytes, blockBytes);
+
+    SET_CSR(thread_, Registers::SetBits, setBits);
+
     clear();
   }
 
@@ -97,7 +133,9 @@ public:
     return waitWhile(Status::Busy) == Status::Ok;
   }
 
-  bool put(Key key, std::span<const std::byte, kValueBytes> value) {
+  bool put(Key key, std::span<const std::byte> value) {
+    if (value.size_bytes() < blockBytes_)
+      throw std::invalid_argument("Span must cover at least block size");
     // std::cerr << "put(" << key << ")" << std::endl;
     startOperation(key, Operations::Put);
     Status first = waitWhile(Status::Busy);
@@ -106,8 +144,8 @@ public:
       return false;
     }
 
-    std::memcpy(staging_, value.data(), kValueBytes);
-    coyote::localSg sg = {.addr = staging_, .len = kValueBytes};
+    std::memcpy(staging_, value.data(), blockBytes_);
+    coyote::localSg sg = {.addr = staging_, .len = blockBytes_};
     thread_.invoke(coyote::CoyoteOper::LOCAL_READ, sg);
     Status last = waitWhile(Status::DataTransfer);
     if (last != Status::Ok) {
@@ -117,17 +155,19 @@ public:
     return last == Status::Ok;
   }
 
-  bool get(Key key, std::span<std::byte, kValueBytes> out) {
+  bool get(Key key, std::span<std::byte> out) {
+    if (out.size_bytes() < blockBytes_)
+      throw std::invalid_argument("Span must cover at least block size");
     // std::cerr << "get(" << key << ")" << std::endl;
     thread_.clearCompleted();
     startOperation(key, Operations::Get);
     if (waitWhile(Status::Busy) == Status::Miss)
       return false;
-    coyote::localSg sg = {.addr = staging_, .len = kValueBytes};
+    coyote::localSg sg = {.addr = staging_, .len = blockBytes_};
     thread_.invoke(coyote::CoyoteOper::LOCAL_WRITE, sg);
     while (thread_.checkCompleted(coyote::CoyoteOper::LOCAL_WRITE) != 1) {
     }
-    std::memcpy(out.data(), staging_, kValueBytes);
+    std::memcpy(out.data(), staging_, blockBytes_);
     return waitWhile(Status::DataTransfer) == Status::Ok;
   }
 

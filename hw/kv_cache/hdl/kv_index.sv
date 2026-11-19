@@ -1,11 +1,5 @@
 import kvDefs::*;
 
-/**
- * @brief   Index for the HBM KV cache
- *
- *  @param KV_CACHE_ASSOC      Set associativity
- *  @param KV_CACHE_SETS       Number of sets per associativity
- */
 module kv_index (
   input logic aclk,
   input logic aresetn,
@@ -24,7 +18,7 @@ if (KV_INDEX_ENTRY_BITS != 72) begin : g_check_entry
   $error("kv_index_entry_t must be 72 bits (one URAM width), got %0d", $bits(kv_index_entry_t));
 end
 
-localparam integer RAM_ADDR_BITS = KV_CACHE_SETS_BITS;
+localparam integer RAM_ADDR_BITS = KV_CACHE_MAX_SETS_BITS;
 localparam integer RAM_DATA_BITS = KV_INDEX_ENTRY_BITS;
 localparam integer RAM_LATENCY = 2;
 
