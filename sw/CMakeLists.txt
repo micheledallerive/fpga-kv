@@ -56,3 +56,7 @@ target_link_libraries(kv_cache_test PRIVATE kv_cache GTest::gtest_main)
 
 add_executable(kv_cache_bench bench/main.cpp)
 target_link_libraries(kv_cache_bench PRIVATE kv_cache benchmark::benchmark)
+
+add_executable(kv_cache_bench_profile bench/main.cpp)
+target_link_libraries(kv_cache_bench_profile PRIVATE kv_cache benchmark::benchmark)
+target_compile_definitions(kv_cache_bench_profile PRIVATE KV_PROFILE=1)

@@ -11,15 +11,19 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#ifndef KV_PROFILE
-#define KV_PROFILE 0
-#endif
-
 namespace {
 constexpr unsigned flog2(unsigned long long n) {
   if (n == 0)
     throw "flog2(0) is undefined";
   return std::bit_width(n) - 1;
+}
+
+static inline constexpr size_t kCopyChunk = 8 << 20;
+void chunked_memcpy(void *dst, const void *src, size_t len) {
+  auto *d = static_cast<std::byte *>(dst);
+  auto *s = static_cast<const std::byte *>(src);
+  for (size_t offset = 0; offset < len; offset += kCopyChunk)
+    std::memcpy(d + offset, s + offset, std::min(len - offset, kCopyChunk));
 }
 } // namespace
 
@@ -38,24 +42,27 @@ static inline constexpr size_t kMapChunk = coyote::MAX_TRANSFER_SIZE;
 #define GET_CSR(thread, reg) thread.getCSR(static_cast<uint32_t>(reg))
 
 class KvCache {
-private:
-  static inline constexpr size_t kMaxSets = kMaxCacheEntries / kAssoc;
-  static_assert(kMaxSets > 0);
-  static inline constexpr size_t kMaxSetsBits = flog2(kMaxSets);
-
 #if KV_PROFILE
+public:
   struct Stats {
     uint64_t putCopyNs_ = 0, putDmaNs_ = 0, putCount_ = 0;
     uint64_t getDmaNs_ = 0, getCopyNs_ = 0, getCount_ = 0;
   };
+  const Stats &stats() const { return stats_; }
+  void resetStats() { stats_ = {}; }
+
+private:
   static uint64_t nsSince(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now() - t)
         .count();
   }
-
   Stats stats_{};
 #endif
+private:
+  static inline constexpr size_t kMaxSets = kMaxCacheEntries / kAssoc;
+  static_assert(kMaxSets > 0);
+  static inline constexpr size_t kMaxSetsBits = flog2(kMaxSets);
 
   enum class Registers : uint32_t {
     Control = 0,
@@ -144,18 +151,6 @@ public:
     clear();
   }
   ~KvCache() {
-#if KV_PROFILE
-    if (stats_.putCount_ > 0)
-      std::cerr << "put " << blockBytes_ << " B: copy "
-                << stats_.putCopyNs_ / stats_.putCount_ / 1e3 << " us, dma "
-                << stats_.putDmaNs_ / stats_.putCount_ / 1e3 << " us ("
-                << stats_.putCount_ << " ops)\n";
-    if (stats_.getCount_ > 0)
-      std::cerr << "get " << blockBytes_ << " B: dma "
-                << stats_.getDmaNs_ / stats_.getCount_ / 1e3 << " us, copy "
-                << stats_.getCopyNs_ / stats_.getCount_ / 1e3 << " us ("
-                << stats_.getCount_ << " ops)\n";
-#endif
     for (size_t off = 0; off < cacheBytes_; off += kMapChunk)
       thread_.userUnmap(static_cast<char *>(hmem_) + off);
     munmap(hmem_, cacheBytes_);
@@ -237,7 +232,7 @@ public:
     auto t1 = std::chrono::steady_clock::now();
 #endif
 
-    std::memcpy(out.data(), staging_, blockBytes_);
+    chunked_memcpy(out.data(), staging_, blockBytes_);
 
 #if KV_PROFILE
     stats_.getCopyNs_ += nsSince(t1);

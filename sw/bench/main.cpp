@@ -23,6 +23,19 @@ static constexpr size_t kHbmBudget = size_t{7} << 30;
 static constexpr size_t kMaxKeys = 4096;
 static constexpr uint64_t kMult = 0x9E3779B97F4A7C15ull; // kv_hash MULT
 
+#if KV_PROFILE
+static void profileCounters(benchmark::State &state, const KvCache::Stats &s) {
+  if (s.putCount_ > 0) {
+    state.counters["copy_us"] = s.putCopyNs_ / 1e3 / s.putCount_;
+    state.counters["dma_us"] = s.putDmaNs_ / 1e3 / s.putCount_;
+  }
+  if (s.getCount_ > 0) {
+    state.counters["dma_us"] = s.getDmaNs_ / 1e3 / s.getCount_;
+    state.counters["copy_us"] = s.getCopyNs_ / 1e3 / s.getCount_;
+  }
+}
+#endif
+
 struct Setup {
   uint32_t blockBytes;
   unsigned setBits;
@@ -117,8 +130,14 @@ template <class Op> static void measure(benchmark::State &state, Op op) {
 static void bmPut(benchmark::State &state, const Setup &s) {
   KvCache &c = cacheFor(s);
   std::span<const std::byte> v{gValue.data(), s.blockBytes};
+#if KV_PROFILE
+  c.resetStats();
+#endif
   measure(state, [&](size_t i) { return c.put(s.keys[i % s.keys.size()], v); });
   state.SetBytesProcessed(state.iterations() * s.blockBytes);
+#if KV_PROFILE
+  profileCounters(state, c.stats());
+#endif
 }
 
 static void bmGetHit(benchmark::State &state, const Setup &s) {
@@ -129,9 +148,15 @@ static void bmGetHit(benchmark::State &state, const Setup &s) {
     state.SkipWithError("GET returned the wrong data");
     return;
   }
+#if KV_PROFILE
+  c.resetStats();
+#endif
   measure(state,
           [&](size_t i) { return c.get(s.keys[i % s.keys.size()], out); });
   state.SetBytesProcessed(state.iterations() * s.blockBytes);
+#if KV_PROFILE
+  profileCounters(state, c.stats());
+#endif
 }
 
 static void bmGetMiss(benchmark::State &state, const Setup &s) {
