@@ -5,15 +5,17 @@
 #include <span>
 #include <unistd.h>
 
+static constexpr size_t kBlockSize = 2 * 1024 * 1024;
+
 struct Value {
   uint32_t head;
-  std::byte pad[1024 - 8];
+  std::byte pad[kBlockSize - sizeof(uint32_t) - sizeof(uint32_t)];
   uint32_t tail;
 };
-static_assert(sizeof(Value) == 1024);
+static_assert(sizeof(Value) == kBlockSize);
 
 int main(int argc, char **argv) {
-  KvCache cache{0};
+  KvCache cache{0, 1024 * 1024 * 1024, kBlockSize};
 
   const auto insert = [&](Key key, uint32_t head, uint32_t tail) -> bool {
     const Value value{.head = head, .tail = tail};

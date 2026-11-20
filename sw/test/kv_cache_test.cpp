@@ -1,21 +1,28 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
-#include <bit>
 #include <random>
 #include <unordered_map>
 #include <vector>
 
 #include "kv_cache.hpp"
 
-using Value = std::array<std::byte, kValueBytes>;
+// Test configuration: 2 beats per block, cache sized for all kMaxCacheEntries
+static constexpr uint32_t kBlockBytes = 128;
+static constexpr size_t kCacheBytes = kMaxCacheEntries * kBlockBytes;
 
-// Must match kvDefs (KV_CACHE_ASSOC) and kv_hash (MULT, top bits)
-static constexpr size_t kAssoc = 32;
-static constexpr size_t kSets = kMaxEntries / kAssoc;
-static constexpr unsigned kSetBits = std::countr_zero(kSets);
+// Same set count as the KvCache constructor writes to SetBits
+static constexpr unsigned kSetBits =
+    std::min(flog2(kCacheBytes / (kBlockBytes * kAssoc)),
+             flog2(kMaxCacheEntries / kAssoc));
+static constexpr size_t kSets = size_t{1} << kSetBits;
+
+// Must match kv_hash (MULT, top set_bits bits)
 static constexpr uint64_t kMult = 0x9E3779B97F4A7C15ull;
 static_assert(kAssoc == 32, "NRU bits are modelled as uint32_t");
+
+using Value = std::array<std::byte, kBlockBytes>;
 
 static size_t setOf(Key k) { return (k * kMult) >> (64 - kSetBits); }
 
@@ -36,7 +43,8 @@ static Value makeValue(Key key, uint32_t version) {
 }
 
 static KvCache &cache() {
-  static KvCache c{0}; // one cThread for the whole process
+  static KvCache c{0, kCacheBytes,
+                   kBlockBytes}; // one cThread for the whole process
   return c;
 }
 
