@@ -28,6 +28,7 @@ void chunked_memcpy(void *dst, const void *src, size_t len) {
 } // namespace
 
 using Key = uint64_t;
+static inline constexpr size_t kCardChannels = 2;
 static inline constexpr size_t kAssoc = 32;
 static inline constexpr size_t kMaxCacheEntries = 1024 * 64;
 static inline constexpr size_t kMaxBlockBytesBits = 28;
@@ -117,11 +118,11 @@ public:
   explicit KvCache(int32_t vfid, size_t cacheBytes, uint32_t blockBytes)
       : thread_{vfid, getpid()}, blockBytes_{blockBytes},
         cacheBytes_{cacheBytes}, staging_{nullptr}, hmem_{nullptr} {
-    if (blockBytes == 0 || blockBytes % 64 != 0 ||
+    if (blockBytes == 0 || blockBytes % (64 * kCardChannels) != 0 ||
         blockBytes >= (1ULL << kMaxBlockBytesBits)) {
-      throw std::invalid_argument(
-          "Block bytes must be > 0, a multiple of 64 and fit in " +
-          std::to_string(kMaxBlockBytesBits) + " bits");
+      throw std::invalid_argument("Block bytes must be > 0, a multiple of 64 * "
+                                  "(card channels) and fit in " +
+                                  std::to_string(kMaxBlockBytesBits) + " bits");
     }
 
     uint64_t sets = cacheBytes / (blockBytes * kAssoc);

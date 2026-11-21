@@ -20,8 +20,8 @@ module kv_cache (
 
     AXI4SR.s axis_host_recv,
     AXI4SR.m axis_host_send,
-    AXI4SR.s axis_card_recv,
-    AXI4SR.m axis_card_send
+    AXI4SR.s axis_card_recv[N_CARD_AXI],
+    AXI4SR.m axis_card_send[N_CARD_AXI]
 );
 
 kv_key_t key_C;

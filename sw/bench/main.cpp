@@ -16,9 +16,21 @@ static constexpr size_t MiB = 1024 * 1024;
 
 // Sweep: one KvCache per block size, HBM capped at kHbmBudget (needs that much
 // free 2 MiB hugepages on the host)
-static constexpr std::array<size_t, 15> kBlockSizes{
-    64,      4096,     16384,    65536,    262144,   1 << 20,  2 << 20, 4 << 20,
-    8 << 20, 16 << 20, 20 << 20, 24 << 20, 28 << 20, 32 << 20, 36 << 20};
+static constexpr std::array<size_t, 15> kBlockSizes{64 * kCardChannels,
+                                                    4096,
+                                                    16384,
+                                                    65536,
+                                                    262144,
+                                                    1 << 20,
+                                                    2 << 20,
+                                                    4 << 20,
+                                                    8 << 20,
+                                                    16 << 20,
+                                                    20 << 20,
+                                                    24 << 20,
+                                                    28 << 20,
+                                                    32 << 20,
+                                                    36 << 20};
 static constexpr size_t kHbmBudget = size_t{7} << 30;
 static constexpr size_t kMaxKeys = 4096;
 static constexpr uint64_t kMult = 0x9E3779B97F4A7C15ull; // kv_hash MULT

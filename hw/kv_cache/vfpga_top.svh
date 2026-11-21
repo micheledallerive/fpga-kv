@@ -43,8 +43,8 @@ kv_cache inst_cache (
     .cq_wr (cq_wr),
     .axis_host_recv (axis_host_recv[0]),
     .axis_host_send (axis_host_send[0]),
-    .axis_card_recv (axis_card_recv[0]),
-    .axis_card_send (axis_card_send[0])
+    .axis_card_recv (axis_card_recv),
+    .axis_card_send (axis_card_send)
 );
 
 // Unused ports
