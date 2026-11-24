@@ -1,7 +1,9 @@
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -34,6 +36,11 @@ static constexpr std::array<size_t, 15> kBlockSizes{64 * kCardChannels,
 static constexpr size_t kHbmBudget = size_t{7} << 30;
 static constexpr size_t kMaxKeys = 4096;
 static constexpr uint64_t kMult = 0x9E3779B97F4A7C15ull; // kv_hash MULT
+
+// Single calls vs one batch call
+static constexpr std::array<size_t, 6> kBatchBlockSizes{
+    4096, 65536, 1 << 20, 8 << 20, 16 << 20, 36 << 20};
+static constexpr std::array<size_t, 3> kBatchCounts{1, 4, 16};
 
 #if KV_PROFILE
 static void profileCounters(benchmark::State &state, const KvCache::Stats &s) {
@@ -80,6 +87,7 @@ static Setup makeSetup(uint32_t blockBytes) {
 }
 
 static std::vector<std::byte> gValue, gOut;
+static std::vector<std::byte> gBatchIn, gBatchOut; // one row per block
 static std::unique_ptr<KvCache> gCache;
 static uint32_t gCacheBlockBytes = 0;
 
@@ -191,6 +199,122 @@ static void bmRemove(benchmark::State &state, const Setup &s) {
   fill(c, s);
 }
 
+// Half-width of the 95% confidence interval of the mean, for 10 repetitions
+static double ci95(const std::vector<double> &v) {
+  if (v.size() != 10)
+    return std::nan("");
+  double mean = 0, var = 0;
+  for (double x : v)
+    mean += x / v.size();
+  for (double x : v)
+    var += (x - mean) * (x - mean) / (v.size() - 1);
+  return 2.262 * std::sqrt(var / v.size()); // t(0.975, 9)
+}
+
+// Each iteration runs both modes on the same blocks, in alternating order.
+// prepare(i) is not timed; the reported time is the batch call
+template <class Prepare, class Single, class Batch>
+static void measurePaired(benchmark::State &state, const Setup &s, size_t n,
+                          Prepare prepare, Single single, Batch batch) {
+  using Clock = std::chrono::steady_clock;
+  auto timed = [](auto &op, double &seconds) {
+    auto t0 = Clock::now();
+    bool ok = op();
+    seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+    return ok;
+  };
+  double singleS = 0, batchS = 0;
+  size_t i = 0;
+  for (auto _ : state) {
+    prepare(i);
+    double ts = 0, tb = 0;
+    bool ok;
+    if (i % 2 == 0) {
+      ok = timed(single, ts);
+      ok = timed(batch, tb) && ok;
+    } else {
+      ok = timed(batch, tb);
+      ok = timed(single, ts) && ok;
+    }
+    state.SetIterationTime(tb);
+    if (!ok) {
+      state.SkipWithError("operation returned the wrong result");
+      break;
+    }
+    ++i;
+    singleS += ts;
+    batchS += tb;
+  }
+  if (i == 0)
+    return;
+  double blocks = static_cast<double>(i) * n;
+  state.counters["single_us"] = singleS * 1e6 / blocks; // per block
+  state.counters["batch_us"] = batchS * 1e6 / blocks;   // per block
+  state.counters["speedup"] = singleS / batchS;
+  state.SetBytesProcessed(state.iterations() * n * s.blockBytes);
+}
+
+static bool allOk(const std::vector<bool> &ok) {
+  return std::all_of(ok.begin(), ok.end(), [](bool b) { return b; });
+}
+
+// n overwrites of resident keys, each from its own buffer
+static void bmPutBatch(benchmark::State &state, const Setup &s, size_t n) {
+  KvCache &c = cacheFor(s);
+  std::vector<KvCache::PutRequest> reqs(n);
+  for (size_t j = 0; j < n; ++j) {
+    std::byte *row = gBatchIn.data() + j * s.blockBytes;
+    std::memcpy(row, gValue.data(), s.blockBytes); // same value as fill()
+    reqs[j].buffer = {row, s.blockBytes};
+  }
+  measurePaired(
+      state, s, n,
+      [&](size_t i) {
+        for (size_t j = 0; j < n; ++j)
+          reqs[j].key = s.keys[(i * n + j) % s.keys.size()];
+      },
+      [&] {
+        bool ok = true;
+        for (const auto &r : reqs)
+          ok = c.put(r.key, r.buffer) && ok;
+        return ok;
+      },
+      [&] { return allOk(c.put_many(reqs)); });
+}
+
+// n hits, each into its own buffer
+static void bmGetBatch(benchmark::State &state, const Setup &s, size_t n) {
+  KvCache &c = cacheFor(s);
+  std::vector<KvCache::GetRequest> reqs(n);
+  auto setKeys = [&](size_t i) {
+    for (size_t j = 0; j < n; ++j)
+      reqs[j].key = s.keys[(i * n + j) % s.keys.size()];
+  };
+  for (size_t j = 0; j < n; ++j) {
+    std::byte *row = gBatchOut.data() + j * s.blockBytes;
+    std::memset(row, 0, s.blockBytes);
+    reqs[j].buffer = {row, s.blockBytes};
+  }
+  setKeys(0);
+  bool correct = allOk(c.get_many(reqs));
+  for (const auto &r : reqs)
+    correct = correct &&
+              std::memcmp(r.buffer.data(), gValue.data(), s.blockBytes) == 0;
+  if (!correct) {
+    state.SkipWithError("GET returned the wrong data");
+    return;
+  }
+  measurePaired(
+      state, s, n, setKeys,
+      [&] {
+        bool ok = true;
+        for (const auto &r : reqs)
+          ok = c.get(r.key, r.buffer) && ok;
+        return ok;
+      },
+      [&] { return allOk(c.get_many(reqs)); });
+}
+
 int main(int argc, char **argv) {
   benchmark::Initialize(&argc, argv);
   if (benchmark::ReportUnrecognizedArguments(argc, argv))
@@ -201,6 +325,8 @@ int main(int argc, char **argv) {
   gOut.resize(gValue.size());
   for (size_t j = 0; j < gValue.size(); ++j)
     gValue[j] = static_cast<std::byte>(j * 31 + 7);
+  gBatchIn.resize(kBatchCounts.back() * kBatchBlockSizes.back());
+  gBatchOut.resize(gBatchIn.size());
 
   std::vector<Setup> setups; // the registered lambdas hold references into it
   for (uint32_t b : kBlockSizes)
@@ -223,6 +349,24 @@ int main(int argc, char **argv) {
     add("Exists", bmExists);
     add("Remove", bmRemove)
         ->Iterations(static_cast<benchmark::IterationCount>(s.keys.size()));
+
+    if (std::find(kBatchBlockSizes.begin(), kBatchBlockSizes.end(),
+                  s.blockBytes) == kBatchBlockSizes.end())
+      continue;
+    auto addBatch = [&](const std::string &op,
+                        void (*fn)(benchmark::State &, const Setup &, size_t)) {
+      for (size_t n : kBatchCounts) {
+        std::string name =
+            op + "/" + std::to_string(s.blockBytes) + "/" + std::to_string(n);
+        benchmark::RegisterBenchmark(
+            name.c_str(), [&s, fn, n](benchmark::State &st) { fn(st, s, n); })
+            ->UseManualTime()
+            ->Unit(benchmark::kMicrosecond)
+            ->ComputeStatistics("ci95", ci95);
+      }
+    };
+    addBatch("PutBatch", bmPutBatch);
+    addBatch("GetBatch", bmGetBatch);
   }
 
   benchmark::RunSpecifiedBenchmarks();

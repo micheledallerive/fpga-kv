@@ -9,7 +9,10 @@
 #include "kv_cache.hpp"
 
 // Test configuration: 2 beats per block, cache sized for all kMaxCacheEntries
-static constexpr uint32_t kBlockBytes = 128;
+#ifndef KV_TEST_BLOCK_BYTES
+#define KV_TEST_BLOCK_BYTES 1024 * 8
+#endif
+static constexpr uint32_t kBlockBytes = KV_TEST_BLOCK_BYTES;
 static constexpr size_t kCacheBytes = kMaxCacheEntries * kBlockBytes;
 
 // Same set count as the KvCache constructor writes to SetBits
@@ -38,7 +41,8 @@ static std::vector<Key> keysInSets(size_t nSets, size_t n) {
 static Value makeValue(Key key, uint32_t version) {
   Value v;
   for (size_t j = 0; j < v.size(); ++j)
-    v[j] = static_cast<std::byte>((key * 31 + version * 7 + j) & 0xFF);
+    v[j] = static_cast<std::byte>((key * 31 + version * 7 + j + (j >> 8) * 13) &
+                                  0xFF);
   return v;
 }
 
@@ -98,19 +102,84 @@ protected:
 
   // Each helper runs the operation on the hardware and checks it against the
   // model
-  void put(Key k, const Value &v) {
+  void modelPut(Key k, const Value &v) {
     size_t s = setOf(k);
     int w = hitWay(s, k);
     if (w < 0)
       w = freeWay(s);
     if (w < 0)
       w = victimWay(s); // never -1: NRU bits are never all ones
-    ASSERT_TRUE(cache().put(k, v)) << "put key " << k;
     if (ways[s][w].valid && ways[s][w].key != k)
       values.erase(ways[s][w].key); // evicted
     ways[s][w] = {true, k};
     nru[s] = nruUse(nru[s], w); // touch on hit and write give the same bits
     values[k] = v;
+  }
+  void put(Key k, const Value &v) {
+    ASSERT_TRUE(cache().put(k, v)) << "put key " << k;
+    modelPut(k, v);
+  }
+  void putMany(const std::vector<Key> &keys, uint32_t version) {
+    std::vector<Value> in;
+    for (size_t i = 0; i < keys.size(); ++i)
+      in.push_back(makeValue(keys[i], version + i));
+    std::vector<KvCache::PutRequest> reqs;
+    for (size_t i = 0; i < keys.size(); ++i)
+      reqs.push_back({keys[i], in[i]});
+    ASSERT_EQ(cache().put_many(reqs), std::vector<bool>(keys.size(), true));
+    for (size_t i = 0; i < keys.size(); ++i)
+      modelPut(keys[i], in[i]);
+  }
+  void getMany(const std::vector<Key> &keys) {
+    Value untouched;
+    untouched.fill(std::byte{0xA5});
+    std::vector<Value> out(keys.size(), untouched);
+    std::vector<KvCache::GetRequest> reqs;
+    std::vector<bool> expected;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      reqs.push_back({keys[i], out[i]});
+      expected.push_back(hitWay(setOf(keys[i]), keys[i]) >= 0);
+    }
+    ASSERT_EQ(cache().get_many(reqs), expected);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (!expected[i]) {
+        ASSERT_TRUE(out[i] == untouched) << "miss wrote buffer " << i;
+        continue;
+      }
+      ASSERT_TRUE(out[i] == values[keys[i]]) << "value of key " << keys[i];
+      size_t s = setOf(keys[i]);
+      nru[s] = nruUse(nru[s], hitWay(s, keys[i]));
+    }
+  }
+  void runRandomBatches(const std::vector<Key> &pool, uint32_t steps) {
+    std::mt19937_64 rng{54321};
+    std::uniform_int_distribution<size_t> pick{0, pool.size() - 1};
+    std::uniform_int_distribution<size_t> size{1, 9};
+    std::uniform_int_distribution<int> op{0, 4};
+    for (uint32_t i = 0; i < steps; ++i) {
+      std::vector<Key> keys(size(rng));
+      for (Key &k : keys)
+        k = pool[pick(rng)]; // duplicates allowed
+      switch (op(rng)) {
+      case 0:
+        putMany(keys, i);
+        break;
+      case 1:
+        getMany(keys);
+        break;
+      case 2:
+        put(keys[0], makeValue(keys[0], i));
+        break;
+      case 3:
+        get(keys[0]);
+        break;
+      case 4:
+        remove(keys[0]);
+        break;
+      }
+      if (HasFatalFailure())
+        FAIL() << "step " << i;
+    }
   }
   void get(Key k) {
     size_t s = setOf(k);
@@ -236,4 +305,67 @@ TEST_F(KvCacheTest, RandomAgainstModel) {
 TEST_F(KvCacheTest, RandomFewSetsEvicts) {
   // 4 sets x 32 ways = 128 slots, 256 keys: sets fill up and PUTs evict
   runRandom(keysInSets(4, 256), 2000);
+}
+
+TEST_F(KvCacheTest, BatchEmpty) {
+  ASSERT_TRUE(cache().put_many({}).empty());
+  ASSERT_TRUE(cache().get_many({}).empty());
+}
+
+TEST_F(KvCacheTest, BatchRoundTripSizes) {
+  for (size_t n : {1, 2, 3, 8, 33}) {
+    std::vector<Key> keys;
+    for (Key k = 0; k < n; ++k)
+      keys.push_back(1000 * n + k);
+    putMany(keys, n);
+    getMany(keys);
+    if (HasFatalFailure())
+      FAIL() << "batch size " << n;
+  }
+}
+
+TEST_F(KvCacheTest, GetManyMisses) {
+  putMany({1, 2, 3}, 0);
+  getMany({1, 100, 2, 101, 102, 3}); // single and consecutive misses
+  getMany({100, 1});                 // first misses
+  getMany({1, 100});                 // last misses
+  getMany({100, 101, 102});          // all miss
+  getMany({1, 2, 3});
+}
+
+TEST_F(KvCacheTest, BatchDuplicateKeys) {
+  putMany({7, 7, 8, 7}, 0); // last value wins
+  getMany({7, 7, 8, 7});
+}
+
+TEST_F(KvCacheTest, BatchMixedWithSingle) {
+  putMany({1, 2, 3}, 0);
+  get(2);
+  getMany({3, 1});
+  put(2, makeValue(2, 9));
+  getMany({1, 2, 3});
+  get(1); // completion counter restarts after a batch
+}
+
+TEST_F(KvCacheTest, BatchShortBufferThrows) {
+  put(1, makeValue(1, 0));
+  Value v{};
+  std::span<std::byte> whole{v};
+  auto shortSpan = whole.first(kBlockBytes - 1);
+  std::vector<KvCache::PutRequest> puts{{2, whole}, {3, shortSpan}};
+  std::vector<KvCache::GetRequest> gets{{1, whole}, {1, shortSpan}};
+  ASSERT_THROW(cache().put_many(puts), std::invalid_argument);
+  ASSERT_THROW(cache().get_many(gets), std::invalid_argument);
+  exists(2); // nothing was started
+  get(1);
+}
+
+TEST_F(KvCacheTest, PutManyEvicts) {
+  auto keys = keysInSets(1, kAssoc + 8); // all in set 0
+  putMany(keys, 0);
+  getMany(keys); // exact victims checked against the model
+}
+
+TEST_F(KvCacheTest, RandomBatches) {
+  runRandomBatches(keysInSets(4, 256), 1000);
 }

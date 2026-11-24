@@ -1,6 +1,7 @@
 #pragma once
 
 #include "coyote/cDefs.hpp"
+#include "coyote/cOps.hpp"
 #include <boost/preprocessor/tuple/rem.hpp>
 #include <chrono>
 #include <coyote/cThread.hpp>
@@ -33,6 +34,7 @@ static inline constexpr size_t kAssoc = 32;
 static inline constexpr size_t kMaxCacheEntries = 1024 * 64;
 static inline constexpr size_t kMaxBlockBytesBits = 28;
 
+static inline constexpr size_t kStagingBuffers = 2;
 static inline constexpr size_t kMapChunk = coyote::MAX_TRANSFER_SIZE;
 
 #define SET_CSR(thread, reg, value)                                            \
@@ -80,7 +82,7 @@ private:
   mutable coyote::cThread thread_;
   uint32_t blockBytes_;
   size_t cacheBytes_;
-  void *staging_;
+  std::array<void *, kStagingBuffers> staging_;
   void *hmem_;
 
   void startOperation(Key key, Operations op) const {
@@ -88,10 +90,13 @@ private:
     SET_CSR(thread_, Registers::Control, op);
   }
 
+  Status getStatus() const {
+    return static_cast<Status>(GET_CSR(thread_, Registers::Status));
+  }
+
   Status waitWhile(Status pending) const {
     Status s;
-    while ((s = static_cast<Status>(GET_CSR(thread_, Registers::Status))) ==
-           pending) {
+    while ((s = getStatus()) == pending) {
     }
     return s;
   }
@@ -117,7 +122,7 @@ private:
 public:
   explicit KvCache(int32_t vfid, size_t cacheBytes, uint32_t blockBytes)
       : thread_{vfid, getpid()}, blockBytes_{blockBytes},
-        cacheBytes_{cacheBytes}, staging_{nullptr}, hmem_{nullptr} {
+        cacheBytes_{cacheBytes}, staging_{}, hmem_{nullptr} {
     if (blockBytes == 0 || blockBytes % (64 * kCardChannels) != 0 ||
         blockBytes >= (1ULL << kMaxBlockBytesBits)) {
       throw std::invalid_argument("Block bytes must be > 0, a multiple of 64 * "
@@ -141,9 +146,11 @@ public:
     SET_CSR(thread_, Registers::HBMAddr, reinterpret_cast<uintptr_t>(hmem_));
     SET_CSR(thread_, Registers::Ctid, thread_.getCtid());
 
-    staging_ = thread_.getMem({coyote::CoyoteAllocType::HPF, blockBytes});
-    if (staging_ == nullptr) {
-      throw std::runtime_error("Could not allocate staging memory");
+    for (size_t i = 0; i < kStagingBuffers; ++i) {
+      staging_[i] = thread_.getMem({coyote::CoyoteAllocType::HPF, blockBytes});
+      if (staging_[i] == nullptr) {
+        throw std::runtime_error("Could not allocate staging memory");
+      }
     }
     SET_CSR(thread_, Registers::BlockBytes, blockBytes);
 
@@ -172,6 +179,63 @@ public:
     return waitWhile(Status::Busy) == Status::Ok;
   }
 
+  struct PutRequest {
+    Key key;
+    std::span<const std::byte> buffer;
+  };
+
+  std::vector<bool> put_many(const std::vector<PutRequest> &requests) {
+    for (const auto &req : requests)
+      if (req.buffer.size_bytes() < blockBytes_)
+        throw std::invalid_argument("Span must cover at least block size");
+
+    std::vector<bool> ok(requests.size(), false);
+    if (requests.empty())
+      return ok;
+
+    const auto copy = [&](size_t idx, int bufferIdx) {
+      std::memcpy(staging_[bufferIdx], requests[idx].buffer.data(),
+                  blockBytes_);
+    };
+
+    const auto waitDone = [&]() -> Status {
+      Status s;
+      while ((s = getStatus()) == Status::Busy || s == Status::DataTransfer) {
+      }
+      return s;
+    };
+
+    size_t activeStagingIdx = 0;
+    copy(0, activeStagingIdx);
+    for (size_t i = 0; i < requests.size(); ++i) {
+      size_t otherStagingIdx = (activeStagingIdx + 1) % kStagingBuffers;
+
+      startOperation(requests[i].key, Operations::Put);
+      bool waitingData = waitWhile(Status::Busy) == Status::DataTransfer;
+      if (waitingData) {
+        // Start DMA
+        coyote::localSg sg = {.addr = staging_[activeStagingIdx],
+                              .len = blockBytes_};
+        thread_.invoke(coyote::CoyoteOper::LOCAL_READ, sg);
+      } else {
+        ok[i] = false;
+      }
+
+      // Overlap copy
+      if (i + 1 < requests.size()) {
+        copy(i + 1, otherStagingIdx);
+      }
+
+      if (waitingData) {
+        ok[i] = waitDone() == Status::Ok;
+      }
+
+      activeStagingIdx = otherStagingIdx;
+    }
+
+    return ok;
+  }
+
   bool put(Key key, std::span<const std::byte> value) {
     if (value.size_bytes() < blockBytes_)
       throw std::invalid_argument("Span must cover at least block size");
@@ -187,14 +251,14 @@ public:
     auto t0 = std::chrono::steady_clock::now();
 #endif
 
-    std::memcpy(staging_, value.data(), blockBytes_);
+    std::memcpy(staging_[0], value.data(), blockBytes_);
 
 #if KV_PROFILE
     auto t1 = std::chrono::steady_clock::now();
     stats_.putCopyNs_ += nsSince(t0);
 #endif
 
-    coyote::localSg sg = {.addr = staging_, .len = blockBytes_};
+    coyote::localSg sg = {.addr = staging_[0], .len = blockBytes_};
     thread_.invoke(coyote::CoyoteOper::LOCAL_READ, sg);
     Status last = waitWhile(Status::DataTransfer);
 
@@ -210,6 +274,63 @@ public:
     return last == Status::Ok;
   }
 
+  struct GetRequest {
+    Key key;
+    std::span<std::byte> buffer;
+  };
+
+  std::vector<bool> get_many(const std::vector<GetRequest> &requests) {
+    for (const auto &req : requests)
+      if (req.buffer.size_bytes() < blockBytes_)
+        throw std::invalid_argument("Span must cover at least block size");
+
+    std::vector<bool> ok(requests.size(), false);
+    if (requests.empty())
+      return ok;
+
+    thread_.clearCompleted();
+
+    const auto doGet = [&](size_t requestIdx, size_t stagingIdx) -> bool {
+      startOperation(requests[requestIdx].key, Operations::Get);
+      if (waitWhile(Status::Busy) == Status::Miss)
+        return false; // miss
+      coyote::localSg sg{.addr = staging_[stagingIdx], .len = blockBytes_};
+      thread_.invoke(coyote::CoyoteOper::LOCAL_WRITE, sg);
+      return true;
+    };
+
+    const auto copy = [&](size_t requestIdx, size_t stagingIdx) {
+      chunked_memcpy(requests[requestIdx].buffer.data(), staging_[stagingIdx],
+                     blockBytes_);
+    };
+
+    size_t activeStagingIdx = 0;
+    uint32_t completed = 0;
+
+    ok[0] = doGet(0, activeStagingIdx);
+    for (size_t i = 0; i < requests.size(); ++i) {
+      size_t otherStagingIdx = (activeStagingIdx + 1) % kStagingBuffers;
+
+      if (ok[i]) {
+        ++completed; // one host LOCAL_WRITE per hit
+        while (thread_.checkCompleted(coyote::CoyoteOper::LOCAL_WRITE) <
+               completed) {
+        }
+        ok[i] = waitWhile(Status::DataTransfer) == Status::Ok;
+      }
+
+      if (i + 1 < requests.size())
+        ok[i + 1] = doGet(i + 1, otherStagingIdx);
+
+      if (ok[i])
+        copy(i, activeStagingIdx); // overlaps with the DMA of block i + 1
+
+      activeStagingIdx = otherStagingIdx;
+    }
+
+    return ok;
+  }
+
   bool get(Key key, std::span<std::byte> out) {
     if (out.size_bytes() < blockBytes_)
       throw std::invalid_argument("Span must cover at least block size");
@@ -223,7 +344,7 @@ public:
     auto t0 = std::chrono::steady_clock::now();
 #endif
 
-    coyote::localSg sg = {.addr = staging_, .len = blockBytes_};
+    coyote::localSg sg = {.addr = staging_[0], .len = blockBytes_};
     thread_.invoke(coyote::CoyoteOper::LOCAL_WRITE, sg);
     while (thread_.checkCompleted(coyote::CoyoteOper::LOCAL_WRITE) != 1) {
     }
@@ -233,7 +354,7 @@ public:
     auto t1 = std::chrono::steady_clock::now();
 #endif
 
-    chunked_memcpy(out.data(), staging_, blockBytes_);
+    chunked_memcpy(out.data(), staging_[0], blockBytes_);
 
 #if KV_PROFILE
     stats_.getCopyNs_ += nsSince(t1);
