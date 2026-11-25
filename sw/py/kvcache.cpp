@@ -1,5 +1,6 @@
 #include "kv_cache.hpp"
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 
 namespace py = pybind11;
 
@@ -18,8 +19,39 @@ PYBIND11_MODULE(kvcache, m) {
            [](KvCache &c, uint64_t key, const py::buffer &b) {
              auto s = asBytes(b, false);
              py::gil_scoped_release nogil;
-             c.put(key, s);
+             return c.put(key, s);
            })
+      .def(
+          "put_many",
+          [](KvCache &c, const std::vector<uint64_t> &keys,
+             const std::vector<py::buffer> &data) {
+            if (keys.size() != data.size())
+              throw std::invalid_argument(
+                  "keys and data must have the same length");
+            std::vector<KvCache::PutRequest> reqs;
+            reqs.reserve(keys.size());
+            for (size_t i = 0; i < keys.size(); ++i) {
+              reqs.emplace_back(keys[i], asBytes(data[i], false));
+            }
+            py::gil_scoped_release _;
+            return c.put_many(reqs);
+          },
+          py::arg("keys"), py::arg("data"))
+      .def(
+          "get_many",
+          [](KvCache &c, const std::vector<uint64_t> &keys,
+             const std::vector<py::buffer> &data) {
+            if (keys.size() != data.size())
+              throw std::invalid_argument(
+                  "keys and data must have the same length");
+            std::vector<KvCache::GetRequest> reqs;
+            reqs.reserve(keys.size());
+            for (size_t i = 0; i < keys.size(); ++i)
+              reqs.push_back({keys[i], asBytes(data[i], true)});
+            py::gil_scoped_release nogil;
+            return c.get_many(reqs);
+          },
+          py::arg("keys"), py::arg("data"))
       .def("get",
            [](KvCache &c, uint64_t key, const py::buffer &b) {
              auto s = asBytes(b, true);
