@@ -1,3 +1,5 @@
 [submodule "submodules/Coyote"]
 	path = submodules/Coyote
 	url = https://github.com/fpgasystems/Coyote.git
+[submodule "Coyote"]
+	url = git@github.com:micheledallerive/Coyote.git
