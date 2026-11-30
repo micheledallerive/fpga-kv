@@ -5,7 +5,7 @@
 #include <span>
 #include <unistd.h>
 
-static constexpr size_t kBlockSize = 2 * 1024 * 1024;
+static constexpr size_t kBlockSize = 36 * 1024 * 1024;
 
 struct Value {
   uint32_t head;
@@ -15,17 +15,17 @@ struct Value {
 static_assert(sizeof(Value) == kBlockSize);
 
 int main(int argc, char **argv) {
-  KvCache cache{0, 1024 * 1024 * 1024, kBlockSize};
+  KvCache cache{0, 1024 * 1024 * 1024 * 16ULL, kBlockSize};
 
   const auto insert = [&](Key key, uint32_t head, uint32_t tail) -> bool {
-    const Value value{.head = head, .tail = tail};
-    return cache.put(key, std::as_bytes(std::span<const Value, 1>{&value, 1}));
+    auto *value = new Value{.head = head, .tail = tail};
+    return cache.put(key, std::as_bytes(std::span<const Value, 1>{value, 1}));
   };
 
-  const auto get = [&](Key key) -> std::pair<bool, Value> {
-    Value value;
+  const auto get = [&](Key key) -> std::pair<bool, Value *> {
+    auto *value = new Value{};
     bool result =
-        cache.get(key, std::as_writable_bytes(std::span<Value, 1>{&value, 1}));
+        cache.get(key, std::as_writable_bytes(std::span<Value, 1>{value, 1}));
     return {result, value};
   };
 
@@ -35,15 +35,17 @@ int main(int argc, char **argv) {
   std::cout << std::boolalpha << "exists(67)=" << cache.exists(67) << std::endl;
   for (int i = 0; i < 5; ++i) {
     const auto [ok, value] = get(67);
-    std::cout << std::boolalpha << "get(67)=" << ok << " head=" << value.head
-              << " tail=" << value.tail << std::endl;
+    std::cout << std::boolalpha << "get(67)=" << ok << " head=" << value->head
+              << " tail=" << value->tail << std::endl;
+    delete value;
   }
   std::cout << std::boolalpha << "insert(67, ...)=" << insert(67, 9876, 44445)
             << std::endl;
   {
     const auto [ok, value] = get(67);
-    std::cout << std::boolalpha << "get(67)=" << ok << " head=" << value.head
-              << " tail=" << value.tail << std::endl;
+    std::cout << std::boolalpha << "get(67)=" << ok << " head=" << value->head
+              << " tail=" << value->tail << std::endl;
+    delete value;
   }
   std::cout << std::boolalpha << "remove(67)=" << cache.remove(67) << std::endl;
   std::cout << std::boolalpha << "exists(67)=" << cache.exists(67) << std::endl;
@@ -62,6 +64,7 @@ int main(int argc, char **argv) {
   {
     const auto [ok, value] = get(1);
     std::cout << std::boolalpha << "get(1)=" << ok << std::endl;
+    delete value;
   }
   cache.remove(676767);
 
