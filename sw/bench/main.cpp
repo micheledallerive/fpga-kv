@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#include "host_buffer.hpp"
+#include "buffers.hpp"
 #include "kv_cache.hpp"
 
 static constexpr size_t MiB = 1024 * 1024;
@@ -121,8 +121,8 @@ static KvCache &cacheFor(const Setup &s) {
     gBench.kv.reserve(n);
     for (size_t i = 0; i < n; ++i) {
       gBench.mem.emplace_back(s.blockBytes, true);
-      gBench.kv.push_back(gBench.cache->registerBuffer(
-          gBench.mem[i].data(), gBench.mem[i].size()));
+      gBench.kv.push_back(gBench.cache->registerBuffer(gBench.mem[i].data(),
+                                                       gBench.mem[i].size()));
     }
     fillPattern(gBench.mem[0].span());
 
@@ -311,9 +311,9 @@ static void bmGetBatch(benchmark::State &state, const Setup &s, size_t n) {
   setKeys(0);
   bool correct = allOk(c.get_many(reqs));
   for (const auto &r : reqs)
-    correct = correct && std::memcmp(r.buffer->asSpan().data(),
-                                     gBench.value().asSpan().data(),
-                                     s.blockBytes) == 0;
+    correct = correct &&
+              std::memcmp(r.buffer->asSpan().data(),
+                          gBench.value().asSpan().data(), s.blockBytes) == 0;
   if (!correct) {
     state.SkipWithError("GET returned the wrong data");
     return;

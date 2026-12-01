@@ -7,7 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "host_buffer.hpp"
+#include "buffers.hpp"
 #include "kv_cache.hpp"
 
 // Test configuration: 2 beats per block, cache sized for all kMaxCacheEntries
@@ -412,9 +412,9 @@ TEST_F(KvCacheTest, RegisterOverlapThrows) {
     KvBuffer a = cache().registerBuffer(mem.data(), kBlockBytes);
     ASSERT_THROW(cache().registerBuffer(mem.data(), kBlockBytes),
                  std::invalid_argument); // same range
-    ASSERT_THROW(cache().registerBuffer(mem.data() + kBlockBytes / 2,
-                                        kBlockBytes),
-                 std::invalid_argument); // partial overlap
+    ASSERT_THROW(
+        cache().registerBuffer(mem.data() + kBlockBytes / 2, kBlockBytes),
+        std::invalid_argument); // partial overlap
     KvBuffer b = cache().registerBuffer(mem.data() + kBlockBytes,
                                         kBlockBytes); // adjacent: allowed
   }
