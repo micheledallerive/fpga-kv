@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <random>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -11,11 +13,15 @@
 #include "kv_cache.hpp"
 
 // Test configuration: 2 beats per block, cache sized for all kMaxCacheEntries
-#ifndef KV_TEST_BLOCK_BYTES
-#define KV_TEST_BLOCK_BYTES 1024 * 8
+#if EN_SIM
+#define KV_TEST_BLOCK_BYTES (1024 * 8)
+#define KV_TEST_ENTRIES (1024)
+#else
+#define KV_TEST_BLOCK_BYTES (4 * 1024 * 1024)
+#define KV_TEST_ENTRIES (2 * 1024)
 #endif
 static constexpr uint32_t kBlockBytes = KV_TEST_BLOCK_BYTES;
-static constexpr size_t kCacheBytes = kMaxCacheEntries * kBlockBytes;
+static constexpr size_t kCacheBytes = size_t{KV_TEST_ENTRIES} * kBlockBytes;
 
 // Same set count as the KvCache constructor writes to SetBits
 static constexpr unsigned kSetBits =
@@ -27,7 +33,17 @@ static constexpr size_t kSets = size_t{1} << kSetBits;
 static constexpr uint64_t kMult = 0x9E3779B97F4A7C15ull;
 static_assert(kAssoc == 32, "NRU bits are modelled as uint32_t");
 
-using Value = std::array<std::byte, kBlockBytes>;
+// kv_pin_counter: one tick every kPinGranularity + 1 cycles at 250 MHz (4 ns)
+static constexpr auto kTick =
+    std::chrono::nanoseconds((kPinGranularity + 1) * 4);
+// kv_defs: a lease lives through tick (pin + KV_CACHE_PIN_DURATION = 32), and
+// lease_exp has 6 bits, so it wraps every 64 ticks.
+// Expired, before the wrap:
+static constexpr unsigned kExpiredTicks = 50;
+// In [64, 96]: the wrapped expiry reads as live again unless scrubbed
+static constexpr unsigned kWrappedTicks = 80;
+
+using Value = std::vector<std::byte>;
 
 static size_t setOf(Key k) { return (k * kMult) >> (64 - kSetBits); }
 
@@ -41,7 +57,7 @@ static std::vector<Key> keysInSets(size_t nSets, size_t n) {
 }
 
 static Value makeValue(Key key, uint32_t version) {
-  Value v;
+  Value v(kBlockBytes);
   for (size_t j = 0; j < v.size(); ++j)
     v[j] = static_cast<std::byte>((key * 31 + version * 7 + j + (j >> 8) * 13) &
                                   0xFF);
@@ -75,7 +91,7 @@ struct BufferPool {
     std::memcpy(mem[i].data(), v.data(), v.size());
   }
   Value read(size_t i) const {
-    Value v;
+    Value v(kBlockBytes);
     std::memcpy(v.data(), mem[i].data(), v.size());
     return v;
   }
@@ -94,11 +110,12 @@ static BufferPool &outPool() {
 struct Way {
   bool valid = false;
   Key key = 0;
+  bool pinned = false; // live lease; tests clear it with waitTicks
 };
 
 class KvCacheTest : public ::testing::Test {
 protected:
-  // Mirror of kv_index: ways and NRU bits per set; values of the valid keys
+  // Mirror of kv_index: ways, leases and NRU bits per set; valid keys' values
   std::vector<std::array<Way, kAssoc>> ways =
       std::vector<std::array<Way, kAssoc>>(kSets);
   std::vector<uint32_t> nru = std::vector<uint32_t>(kSets, 0);
@@ -131,33 +148,51 @@ protected:
         w = i;
     return w;
   }
+  // The last unpinned way with NRU bit 0, else the last unpinned way; -1 if
+  // every way is pinned
   int victimWay(size_t s) const {
     int w = -1;
     for (size_t i = 0; i < kAssoc; ++i)
-      if (!((nru[s] >> i) & 1u))
+      if (!ways[s][i].pinned)
+        w = i;
+    for (size_t i = 0; i < kAssoc; ++i)
+      if (!ways[s][i].pinned && !((nru[s] >> i) & 1u))
         w = i;
     return w;
   }
 
+  // Sleeps for n pin ticks; with n >= kExpiredTicks every lease has expired
+  void waitTicks(unsigned n) {
+    std::this_thread::sleep_for(n * kTick);
+    for (auto &set : ways)
+      for (Way &w : set)
+        w.pinned = false;
+  }
+
   // Each helper runs the operation on the hardware and checks it against the
   // model
-  void modelPut(Key k, const Value &v) {
+
+  // Returns false if the PUT is dropped because every way of the set is pinned
+  bool modelPut(Key k, const Value &v) {
     size_t s = setOf(k);
     int w = hitWay(s, k);
     if (w < 0)
       w = freeWay(s);
     if (w < 0)
-      w = victimWay(s); // never -1: NRU bits are never all ones
+      w = victimWay(s);
+    if (w < 0)
+      return false;
     if (ways[s][w].valid && ways[s][w].key != k)
       values.erase(ways[s][w].key); // evicted
-    ways[s][w] = {true, k};
-    nru[s] = nruUse(nru[s], w); // touch on hit and write give the same bits
+    ways[s][w] = {true, k};         // the index write clears the lease
+    nru[s] = nruUse(nru[s], w);     // touch on hit and write give the same bits
     values[k] = v;
+    return true;
   }
   void put(Key k, const Value &v) {
     inPool().write(0, v);
-    ASSERT_TRUE(cache().put(k, inPool().kv[0])) << "put key " << k;
-    modelPut(k, v);
+    ASSERT_EQ(cache().put(k, inPool().kv[0]), modelPut(k, v))
+        << "put key " << k;
   }
   void putMany(const std::vector<Key> &keys, uint32_t version) {
     ASSERT_LE(keys.size(), kPoolSize);
@@ -175,8 +210,7 @@ protected:
   }
   void getMany(const std::vector<Key> &keys) {
     ASSERT_LE(keys.size(), kPoolSize);
-    Value untouched;
-    untouched.fill(std::byte{0xA5});
+    Value untouched(kBlockBytes, std::byte{0xA5});
     std::vector<KvCache::GetRequest> reqs;
     std::vector<bool> expected;
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -229,24 +263,27 @@ protected:
   void get(Key k) {
     size_t s = setOf(k);
     int w = hitWay(s, k);
-    outPool().write(0, Value{});
+    outPool().write(0, Value(kBlockBytes));
     bool found = cache().get(k, outPool().kv[0]);
     ASSERT_EQ(found, w >= 0) << "get key " << k;
     if (found) {
-      ASSERT_EQ(outPool().read(0), values[k]) << "value of key " << k;
+      ASSERT_TRUE(outPool().read(0) == values[k]) << "value of key " << k;
       nru[s] = nruUse(nru[s], w);
     }
   }
-  void exists(Key k) {
-    ASSERT_EQ(cache().exists(k), hitWay(setOf(k), k) >= 0)
-        << "exists key " << k;
+  void exists(Key k, bool pin = false) {
+    size_t s = setOf(k);
+    int w = hitWay(s, k);
+    ASSERT_EQ(cache().exists(k, pin), w >= 0) << "exists key " << k;
+    if (pin && w >= 0)
+      ways[s][w].pinned = true; // EXISTS does not touch the NRU bits
   }
   void remove(Key k) {
     size_t s = setOf(k);
     int w = hitWay(s, k);
     ASSERT_EQ(cache().remove(k), w >= 0) << "remove key " << k;
     if (w >= 0) {
-      ways[s][w].valid = false;
+      ways[s][w] = {}; // the index write clears the lease
       nru[s] &= ~(1u << w);
       values.erase(k);
     }
@@ -338,6 +375,59 @@ TEST_F(KvCacheTest, EvictionSparesRecentlyUsed) {
         << "used key " << keys[i] << " evicted";
   for (Key k : keys)
     get(k); // exact victims checked against the model
+}
+
+// The pins and the evicting PUTs finish well within one lease (32 ticks)
+TEST_F(KvCacheTest, PinnedKeysSurviveEviction) {
+  constexpr size_t kPinned = 4;
+  auto keys = keysInSets(1, 2 * kAssoc); // all in set 0
+  for (size_t i = 0; i < kAssoc; ++i)
+    put(keys[i], makeValue(keys[i], 0));
+  for (size_t i = kAssoc; i < 2 * kAssoc; ++i) {
+    for (size_t j = 0; j < kPinned; ++j)
+      exists(keys[j], true);             // renews the lease
+    put(keys[i], makeValue(keys[i], 0)); // 32 evictions, 28 unpinned ways
+  }
+  for (size_t i = 0; i < kPinned; ++i)
+    ASSERT_TRUE(cache().exists(keys[i]))
+        << "pinned key " << keys[i] << " evicted";
+  for (Key k : keys)
+    get(k); // exact victims checked against the model
+}
+
+TEST_F(KvCacheTest, FullyPinnedSetDropsPutUntilLeasesExpire) {
+#if EN_SIM
+  GTEST_SKIP() << "waits in wall-clock time, the simulation runs slower";
+#endif
+  auto keys = keysInSets(1, kAssoc + 1); // all in set 0
+  Key extra = keys[kAssoc];
+  for (size_t i = 0; i < kAssoc; ++i)
+    put(keys[i], makeValue(keys[i], 0));
+  for (size_t i = 0; i < kAssoc; ++i)
+    exists(keys[i], true);
+  put(extra, makeValue(extra, 0)); // dropped: no unpinned way
+  exists(extra);
+  waitTicks(kExpiredTicks);
+  for (size_t i = 0; i < kAssoc; ++i)
+    get(keys[i]);                  // values intact; a GET does not pin
+  put(extra, makeValue(extra, 1)); // stored: evicts an expired way
+  get(extra);
+}
+
+// Without the scrubber, the wrapped 6-bit expiry would pin the set again
+TEST_F(KvCacheTest, ScrubberClearsExpiredLeases) {
+#if EN_SIM
+  GTEST_SKIP() << "waits in wall-clock time, the simulation runs slower";
+#endif
+  auto keys = keysInSets(1, kAssoc + 1); // all in set 0
+  Key extra = keys[kAssoc];
+  for (size_t i = 0; i < kAssoc; ++i)
+    put(keys[i], makeValue(keys[i], 0));
+  for (size_t i = 0; i < kAssoc; ++i)
+    exists(keys[i], true);
+  waitTicks(kWrappedTicks);
+  put(extra, makeValue(extra, 0)); // stored
+  get(extra);
 }
 
 TEST_F(KvCacheTest, RandomAgainstModel) {

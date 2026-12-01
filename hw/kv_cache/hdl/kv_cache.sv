@@ -10,6 +10,8 @@ module kv_cache (
     input  logic [VADDR_BITS-1:0] mem_addr,
     input  logic [BLOCK_BYTES_BITS-1:0] block_bytes,
     input  logic [KV_CACHE_MAX_SETS_BITS_BITS - 1:0] set_bits,
+    input  logic [63:0] pin_granularity,
+    input  kv_request_metadata_t req_metadata,
     input  logic [PID_BITS-1:0] tid,
     output kv_status_t  status,
 
@@ -39,14 +41,25 @@ always_comb begin
   index_lookup_req.data.set = key_index;
   index_lookup_req.data.key = key_C;
   index_lookup_req.data.touch = (cmd_op == OP_GET || cmd_op == OP_PUT);
+  index_lookup_req.data.pin = req_metadata.pin;
   index_wr.data.set = key_index;
   index_wr.data.key = key_C;
 end
+
+logic [KV_CACHE_PIN_BITS-1:0] pin_tick;
+
+kv_pin_counter cache_pin_counter (
+  .aclk,
+  .aresetn,
+  .pin_granularity,
+  .pin_tick
+);
 
 kv_index cache_ram_index (
   .aclk (aclk),
   .aresetn (aresetn),
   .clr_valid (clr_valid),
+  .pin_tick (pin_tick),
   .ready (index_ready),
 
   .lookup_req (index_lookup_req),
@@ -186,11 +199,16 @@ always_ff @(posedge aclk) begin
             end
           end
           OP_PUT: begin
-            index_wr.data.assoc <= put_assoc;
-            store_vaddr <= `KV_SLOT_VADDR(put_assoc);
-            store_write <= 1'b1;
-            store_valid <= 1'b1;
-            state <= S_STORE;
+            if (!index_lookup_rsp.data.hit && !index_lookup_rsp.data.has_free && !index_lookup_rsp.data.has_evict) begin
+              status <= ST_FULL;
+              state <= S_DONE;
+            end else begin
+              index_wr.data.assoc <= put_assoc;
+              store_vaddr <= `KV_SLOT_VADDR(put_assoc);
+              store_write <= 1'b1;
+              store_valid <= 1'b1;
+              state <= S_STORE;
+            end
           end
           default: begin
             status <= ST_OK;

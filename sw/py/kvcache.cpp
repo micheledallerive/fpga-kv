@@ -7,7 +7,8 @@ namespace py = pybind11;
 static std::span<std::byte> asBytes(const py::buffer &b) {
   py::buffer_info info = b.request(true);
   if (info.ndim != 1 || info.itemsize != 1 || info.strides[0] != 1)
-    throw std::invalid_argument("expected a contiguous, writable 1-D byte buffer");
+    throw std::invalid_argument(
+        "expected a contiguous, writable 1-D byte buffer");
   return {static_cast<std::byte *>(info.ptr), static_cast<size_t>(info.size)};
 }
 
@@ -24,13 +25,13 @@ PYBIND11_MODULE(kvcache, m) {
   // No constructor: made by KvCache.register_buffer. Unmaps when collected;
   // a no-op if its KvCache is already gone.
   py::class_<KvBuffer>(m, "KvBuffer")
+      .def_property_readonly("ptr",
+                             [](const KvBuffer &b) {
+                               return reinterpret_cast<uintptr_t>(
+                                   b.asSpan().data());
+                             })
       .def_property_readonly(
-          "ptr",
-          [](const KvBuffer &b) {
-            return reinterpret_cast<uintptr_t>(b.asSpan().data());
-          })
-      .def_property_readonly("size",
-                             [](const KvBuffer &b) { return b.asSpan().size(); });
+          "size", [](const KvBuffer &b) { return b.asSpan().size(); });
 
   py::class_<KvCache>(m, "KvCache")
       .def(py::init<int32_t, size_t, uint32_t>(), py::arg("vfid"),
@@ -88,7 +89,8 @@ PYBIND11_MODULE(kvcache, m) {
             return c.get_many(reqs);
           },
           py::arg("keys"), py::arg("buffers"))
-      .def("exists", &KvCache::exists, py::call_guard<py::gil_scoped_release>())
+      .def("exists", &KvCache::exists, py::arg("key"), py::arg("pin") = false,
+           py::call_guard<py::gil_scoped_release>())
       .def("remove", &KvCache::remove,
            py::call_guard<py::gil_scoped_release>());
 }

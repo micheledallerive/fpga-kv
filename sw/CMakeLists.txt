@@ -21,6 +21,9 @@ endif()
 add_library(kv_cache INTERFACE)
 target_include_directories(kv_cache INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(kv_cache INTERFACE Coyote)
+if(EN_SIM)
+  target_compile_definitions(kv_cache INTERFACE EN_SIM)
+endif()
 
 # Test and benchmark frameworks
 include(FetchContent)
@@ -56,6 +59,9 @@ target_link_libraries(kv_cache_test PRIVATE kv_cache GTest::gtest_main)
 
 add_executable(kv_cache_bench bench/main.cpp)
 target_link_libraries(kv_cache_bench PRIVATE kv_cache benchmark::benchmark)
-add_executable(kv_cache_p2p_bench bench/p2p.cpp)
-target_link_libraries(kv_cache_p2p_bench PRIVATE kv_cache benchmark::benchmark)
+
+if (EN_ROCM)
+  add_executable(kv_cache_p2p_bench bench/p2p.cpp)
+  target_link_libraries(kv_cache_p2p_bench PRIVATE kv_cache benchmark::benchmark)
+endif()
 

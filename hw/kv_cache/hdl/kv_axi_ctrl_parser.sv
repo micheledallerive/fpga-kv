@@ -13,6 +13,9 @@ module kv_ctrl_slave (
     output logic [PID_BITS-1:0] tid,
     output logic [BLOCK_BYTES_BITS-1:0] block_bytes,
     output logic [KV_CACHE_MAX_SETS_BITS_BITS - 1:0] set_bits,
+    output logic [63:0] pin_granularity,
+    output kv_request_metadata_t req_metadata,
+
     input  kv_status_t  status
 
 );
@@ -20,7 +23,7 @@ module kv_ctrl_slave (
 /////////////////////////////////////
 //          CONSTANTS             //
 ///////////////////////////////////
-localparam integer N_REGS = 7;
+localparam integer N_REGS = 9;
 localparam integer ADDR_MSB = $clog2(N_REGS);
 localparam integer ADDR_LSB = $clog2(AXIL_DATA_BITS/8);
 localparam integer AXI_ADDR_BITS = ADDR_LSB + ADDR_MSB;
@@ -53,7 +56,8 @@ localparam integer REG_HBM_ADDR = 3;
 localparam integer REG_CTID = 4;
 localparam integer REG_BLOCK_BYTES = 5;
 localparam integer REG_SET_BITS = 6;
-
+localparam integer REG_PIN_GRANULARITY = 7; // How many ticks a single "pin period" is
+localparam integer REQ_REQ_METADATA = 8;
 
 // Write register
 always_ff @(posedge aclk) begin
@@ -97,6 +101,8 @@ always_comb begin
   tid = registers[REG_CTID][PID_BITS-1:0];
   block_bytes = registers[REG_BLOCK_BYTES][BLOCK_BYTES_BITS-1:0];
   set_bits = registers[REG_SET_BITS][KV_CACHE_MAX_SETS_BITS_BITS-1:0];
+  pin_granularity = registers[REG_PIN_GRANULARITY];
+  req_metadata = kv_request_metadata_t'(registers[REQ_REQ_METADATA][$bits(kv_request_metadata_t)-1:0]);
 end
 
 /////////////////////////////////////

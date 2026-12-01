@@ -4,6 +4,7 @@ module kv_index (
   input logic aclk,
   input logic aresetn,
   input logic clr_valid,
+  input logic [KV_CACHE_PIN_BITS-1:0] pin_tick,
   output logic ready,
 
   // Lookup
@@ -27,6 +28,12 @@ logic ram_we[KV_CACHE_ASSOC];
 logic [RAM_ADDR_BITS-1:0] ram_addr;
 kv_index_entry_t ram_input[KV_CACHE_ASSOC];
 kv_index_entry_t ram_output[KV_CACHE_ASSOC];
+
+function automatic logic is_lease_alive(input kv_index_entry_t e);
+  logic [KV_CACHE_PIN_BITS-1:0] left;
+  left = e.lease_exp - pin_tick;
+  return e.leased && left <= KV_CACHE_PIN_DURATION;
+endfunction
 
 for (genvar i = 0; i < KV_CACHE_ASSOC; ++i) begin
   uram_sp_c #(
@@ -74,13 +81,21 @@ function automatic logic [KV_CACHE_ASSOC-1:0] nru_use(
   end else return (ref_bits & ~(KV_CACHE_ASSOC'(1) << way));
 endfunction
 
-typedef enum logic [2:0] { S_IDLE, S_READ, S_WRITE, S_TOUCH, S_CLEAR } state_t;
+typedef enum logic [2:0] { S_IDLE, S_READ, S_WRITE, S_PIN, S_TOUCH, S_CLEAR, S_SCRUB } state_t;
 state_t state = S_IDLE;
+
+
+// SCRUB state
+logic scrub_valid;
+logic scrub_ready;
+logic [RAM_ADDR_BITS-1:0] scrub_set;
+logic [RAM_ADDR_BITS-1:0] scrub_set_C;
 
 always_comb begin
   ready = state == S_IDLE;
-  lookup_req.ready = state == S_IDLE;
-  wr.ready = state == S_IDLE && !lookup_req.valid;
+  scrub_ready = state == S_IDLE;
+  lookup_req.ready = state == S_IDLE && !scrub_valid;
+  wr.ready = state == S_IDLE && !lookup_req.valid && !scrub_valid;
 end
 
 // READ state
@@ -99,6 +114,15 @@ logic nru_bit_value;
 // CLEAR state
 logic [RAM_ADDR_BITS-1:0] clr_addr;
 
+kv_index_scrub inst_scrub (
+  .aclk,
+  .aresetn,
+  .pin_tick,
+  .scrub_valid,
+  .scrub_ready,
+  .scrub_set
+);
+
 always_comb begin
   ram_en = 1'b0;
   for (int i = 0; i < KV_CACHE_ASSOC; ++i) begin
@@ -111,8 +135,10 @@ always_comb begin
   nru_we = 1'b0;
   nru_addr = nru_set_C;
   nru_input = 1'b0;
-
+  
   case (state)
+    S_IDLE: begin
+    end
     S_READ: begin
       ram_en = 1'b1;
       for (int i = 0; i < KV_CACHE_ASSOC; ++i) ram_we[i] = '0;
@@ -120,6 +146,20 @@ always_comb begin
 
       nru_en = 1'b1;
       nru_we = 1'b0;
+    end
+    S_PIN: begin
+      ram_en = 1'b1;
+      ram_we[lookup_rsp.data.hit_assoc] = 1'b1;
+      ram_addr = read_request_C.set;
+      ram_input[lookup_rsp.data.hit_assoc] = ram_output[lookup_rsp.data.hit_assoc];
+      ram_input[lookup_rsp.data.hit_assoc].leased = 1'b1;
+      ram_input[lookup_rsp.data.hit_assoc].lease_exp = pin_tick + KV_CACHE_PIN_DURATION;
+
+      if (read_request_C.touch) begin
+        nru_en = 1'b1;
+        nru_we = 1'b1;
+        nru_input = nru_use(nru_read_value_C, nru_assoc_C, nru_bit_value);
+      end
     end
     S_TOUCH: begin
       nru_en = 1'b1;
@@ -149,6 +189,17 @@ always_comb begin
       nru_input = '0;
       nru_addr = clr_addr;
     end
+    S_SCRUB: begin
+      ram_en = 1'b1;
+      ram_addr = scrub_set_C;
+      if (wait_cnt == RAM_LATENCY) begin
+        for (int i = 0; i < KV_CACHE_ASSOC; ++i) begin
+          ram_we[i] = ram_output[i].leased && !is_lease_alive(ram_output[i]);
+          ram_input[i] = ram_output[i];
+          ram_input[i].leased = 1'b0;
+        end
+      end
+    end
     default:;
   endcase
 end
@@ -162,7 +213,11 @@ always_ff @(posedge aclk) begin
     case (state)
       S_IDLE: begin
         wait_cnt <= '0;
-        if (lookup_req.valid && lookup_req.ready) begin
+        if (scrub_valid) begin
+          scrub_set_C <= scrub_set;
+          state <= S_SCRUB;
+        end 
+        else if (lookup_req.valid && lookup_req.ready) begin
           // accept new read request
           // ...
           read_request_C <= lookup_req.data;
@@ -178,12 +233,13 @@ always_ff @(posedge aclk) begin
         else if (clr_valid) begin
           clr_addr <= '0;
           state <= S_CLEAR;
-        end
+        end 
       end
       S_READ: begin
         if (wait_cnt == RAM_LATENCY) begin
           lookup_rsp.data.hit <= 1'b0;
           lookup_rsp.data.has_free <= 1'b0;
+          lookup_rsp.data.has_evict <= 1'b0;
           state <= S_IDLE;
 
           nru_read_value_C <= nru_output;
@@ -194,7 +250,9 @@ always_ff @(posedge aclk) begin
 
               nru_assoc_C <= i;
               nru_bit_value <= 1'b1;
-              if (read_request_C.touch)
+              if (read_request_C.pin)
+                state <= S_PIN;
+              else if (read_request_C.touch)
                 state <= S_TOUCH;
               else
                 state <= S_IDLE;
@@ -203,7 +261,14 @@ always_ff @(posedge aclk) begin
               lookup_rsp.data.has_free <= 1'b1;
               lookup_rsp.data.free_assoc <= i;
             end
-            if (!nru_output[i]) begin
+            if (!is_lease_alive(ram_output[i])) begin
+              lookup_rsp.data.has_evict <= 1'b1;
+              lookup_rsp.data.evict_assoc <= i;
+            end
+          end
+          for (int i = 0; i < KV_CACHE_ASSOC; ++i) begin
+            if (!nru_output[i] && !is_lease_alive(ram_output[i])) begin
+              lookup_rsp.data.has_evict <= 1'b1;
               lookup_rsp.data.evict_assoc <= i;
             end
           end
@@ -211,6 +276,9 @@ always_ff @(posedge aclk) begin
         end else wait_cnt <= wait_cnt + 1;
       end
       S_TOUCH: begin
+        state <= S_IDLE;
+      end
+      S_PIN: begin
         state <= S_IDLE;
       end
       S_WRITE: begin
@@ -224,6 +292,10 @@ always_ff @(posedge aclk) begin
         if (clr_addr == 2**RAM_ADDR_BITS - 1) begin
           state <= S_IDLE;
         end else clr_addr <= clr_addr + 1;
+      end
+      S_SCRUB: begin
+        if (wait_cnt == RAM_LATENCY) state <= S_IDLE;
+        else wait_cnt <= wait_cnt + 1;
       end
     endcase
   end

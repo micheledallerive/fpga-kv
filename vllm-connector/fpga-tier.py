@@ -55,7 +55,7 @@ class FPGASecondaryTier(SecondaryTierManager):
         if key not in self._offload_key_to_key:
             return LookupResult.MISS
         kvkey = self._offload_key_to_key[key]
-        ok = self._cache.exists(kvkey)
+        ok = self._cache.exists(kvkey, pin=True)
         return LookupResult.HIT if ok else LookupResult.MISS
 
     @override

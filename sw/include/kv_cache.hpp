@@ -3,6 +3,7 @@
 #include "coyote/cDefs.hpp"
 #include "coyote/cOps.hpp"
 #include "kv_buffer.hpp"
+#include <bit>
 #include <boost/preprocessor/tuple/rem.hpp>
 #include <coyote/cThread.hpp>
 #include <cstring>
@@ -27,6 +28,8 @@ static inline constexpr size_t kMaxCacheEntries = 1024 * 64;
 static inline constexpr size_t kMaxBlockBytesBits = 28;
 
 static inline constexpr size_t kMapChunk = coyote::MAX_TRANSFER_SIZE;
+// 250k / 250MHz = 1ms, lease lasts 32 pin ticks = 32 ms
+static inline constexpr size_t kPinGranularity = 250'000;
 
 #define SET_CSR(thread, reg, value)                                            \
   do {                                                                         \
@@ -48,8 +51,17 @@ private:
     HBMAddr,
     Ctid,
     BlockBytes,
-    SetBits
+    SetBits,
+    PinGranularity,
+    ReqMetadata
   };
+
+  struct RequestMetadata {
+    uint64_t pin : 1;
+    uint64_t reserved : 63;
+  };
+  static_assert(sizeof(RequestMetadata) == sizeof(uint64_t));
+
   enum class Operations : uint32_t { Put = 1, Get, Exists, Remove, Clear };
   enum class Status : uint32_t { Busy = 0, Ok, Full, DataTransfer, Miss };
 
@@ -59,8 +71,10 @@ private:
   void *hmem_;
   std::shared_ptr<detail::KvBufferRegistry> registry_;
 
-  void startOperation(Key key, Operations op) const {
+  void startOperation(Key key, Operations op,
+                      RequestMetadata metadata = {}) const {
     SET_CSR(thread_, Registers::Key, key);
+    SET_CSR(thread_, Registers::ReqMetadata, std::bit_cast<uint64_t>(metadata));
     SET_CSR(thread_, Registers::Control, op);
   }
 
@@ -134,6 +148,8 @@ public:
     SET_CSR(thread_, Registers::BlockBytes, blockBytes);
     SET_CSR(thread_, Registers::SetBits, setBits);
 
+    SET_CSR(thread_, Registers::PinGranularity, kPinGranularity);
+
     clear();
   }
   ~KvCache() {
@@ -153,9 +169,9 @@ public:
     return KvBuffer{registry_, ptr, size};
   }
 
-  bool exists(Key key) const {
+  bool exists(Key key, bool pin = false) const {
     // std::cerr << "exists(" << key << ")" << std::endl;
-    startOperation(key, Operations::Exists);
+    startOperation(key, Operations::Exists, RequestMetadata{.pin = pin});
     return waitWhile(Status::Busy) == Status::Ok;
   }
 
@@ -187,6 +203,8 @@ public:
     // std::cerr << "put(" << key << ")" << std::endl;
     startOperation(key, Operations::Put);
     Status first = waitWhile(Status::Busy);
+    if (first == Status::Full)
+      return false;
     if (first != Status::DataTransfer) {
       std::cerr << "put " << key << ": status " << static_cast<uint32_t>(first)
                 << std::endl;

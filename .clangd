@@ -1,0 +1,10 @@
+CompileFlags:
+  Add:
+    - -xhip
+    - --rocm-path=/opt/rocm-6.3.3
+    - --offload-host-only
+    - -nogpulib
+    - -Wno-pragma-once-outside-header
+    - -D__AMDGCN_WAVEFRONT_SIZE=64
+    - -D__AMDGCN_WAVEFRONT_SIZE__=64
+    - -std=gnu++20
