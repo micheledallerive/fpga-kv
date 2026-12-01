@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "host_buffer.hpp"
 #include "kv_cache.hpp"
 
 static constexpr size_t MiB = 1024 * 1024;
@@ -41,19 +42,6 @@ static constexpr uint64_t kMult = 0x9E3779B97F4A7C15ull; // kv_hash MULT
 static constexpr std::array<size_t, 6> kBatchBlockSizes{
     4096, 65536, 1 << 20, 8 << 20, 16 << 20, 36 << 20};
 static constexpr std::array<size_t, 3> kBatchCounts{1, 4, 16};
-
-#if KV_PROFILE
-static void profileCounters(benchmark::State &state, const KvCache::Stats &s) {
-  if (s.putCount_ > 0) {
-    state.counters["copy_us"] = s.putCopyNs_ / 1e3 / s.putCount_;
-    state.counters["dma_us"] = s.putDmaNs_ / 1e3 / s.putCount_;
-  }
-  if (s.getCount_ > 0) {
-    state.counters["dma_us"] = s.getDmaNs_ / 1e3 / s.getCount_;
-    state.counters["copy_us"] = s.getCopyNs_ / 1e3 / s.getCount_;
-  }
-}
-#endif
 
 struct Setup {
   uint32_t blockBytes;
@@ -86,28 +74,62 @@ static Setup makeSetup(uint32_t blockBytes) {
   return s;
 }
 
-static std::vector<std::byte> gValue, gOut;
-static std::vector<std::byte> gBatchIn, gBatchOut; // one row per block
-static std::unique_ptr<KvCache> gCache;
-static uint32_t gCacheBlockBytes = 0;
+// The cache of one block size and its registered buffers, each on its own
+// hugepages (kept in the large TLB, like the old HPF staging buffers).
+// Teardown order does not matter: whichever of cache and KvBuffers goes first
+// unmaps the buffers, and the HostBuffers are freed after their KvBuffers.
+struct Bench {
+  std::unique_ptr<KvCache> cache;
+  std::vector<HostBuffer> mem; // [0] value, [1] out, then batch in, batch out
+  std::vector<KvBuffer> kv;    // same order as mem
+
+  const KvBuffer &value() const { return kv[0]; }
+  const KvBuffer &out() const { return kv[1]; }
+  const KvBuffer &batchIn(size_t j) const { return kv[2 + j]; }
+  const KvBuffer &batchOut(size_t j) const {
+    return kv[2 + kBatchCounts.back() + j];
+  }
+};
+
+static Bench gBench;
+static uint32_t gBenchBlockBytes = 0;
+
+// Same bytes for every block size: byte j is j * 31 + 7
+static void fillPattern(std::span<std::byte> b) {
+  for (size_t j = 0; j < b.size(); ++j)
+    b[j] = static_cast<std::byte>(j * 31 + 7);
+}
 
 static void fill(KvCache &c, const Setup &s) {
-  std::span<const std::byte> v{gValue.data(), s.blockBytes};
   for (Key k : s.keys)
-    if (!c.put(k, v))
+    if (!c.put(k, gBench.value()))
       throw std::runtime_error("preload put failed for key " +
                                std::to_string(k));
 }
-// The cache for this block size, built and filled on first use
+
+// The cache for this block size, built, registered and filled on first use
 static KvCache &cacheFor(const Setup &s) {
-  if (gCacheBlockBytes != s.blockBytes) {
-    gCache.reset(); // unmap and free the previous cache first
-    gCacheBlockBytes = 0;
-    gCache = std::make_unique<KvCache>(0, s.cacheBytes, s.blockBytes);
-    gCacheBlockBytes = s.blockBytes;
-    fill(*gCache, s);
+  if (gBenchBlockBytes != s.blockBytes) {
+    gBench = {}; // unmap and free the previous buffers and cache first
+    gBenchBlockBytes = 0;
+    gBench.cache = std::make_unique<KvCache>(0, s.cacheBytes, s.blockBytes);
+
+    bool batched = std::find(kBatchBlockSizes.begin(), kBatchBlockSizes.end(),
+                             s.blockBytes) != kBatchBlockSizes.end();
+    size_t n = 2 + (batched ? 2 * kBatchCounts.back() : 0);
+    gBench.mem.reserve(n);
+    gBench.kv.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      gBench.mem.emplace_back(s.blockBytes, true);
+      gBench.kv.push_back(gBench.cache->registerBuffer(
+          gBench.mem[i].data(), gBench.mem[i].size()));
+    }
+    fillPattern(gBench.mem[0].span());
+
+    gBenchBlockBytes = s.blockBytes;
+    fill(*gBench.cache, s);
   }
-  return *gCache;
+  return *gBench.cache;
 }
 
 // Times each operation on its own: Google Benchmark gives the mean, this adds
@@ -149,39 +171,29 @@ template <class Op> static void measure(benchmark::State &state, Op op) {
 // Overwrites of resident keys
 static void bmPut(benchmark::State &state, const Setup &s) {
   KvCache &c = cacheFor(s);
-  std::span<const std::byte> v{gValue.data(), s.blockBytes};
-#if KV_PROFILE
-  c.resetStats();
-#endif
+  const KvBuffer &v = gBench.value();
   measure(state, [&](size_t i) { return c.put(s.keys[i % s.keys.size()], v); });
   state.SetBytesProcessed(state.iterations() * s.blockBytes);
-#if KV_PROFILE
-  profileCounters(state, c.stats());
-#endif
 }
 
 static void bmGetHit(benchmark::State &state, const Setup &s) {
   KvCache &c = cacheFor(s);
-  std::span<std::byte> out{gOut.data(), s.blockBytes};
+  const KvBuffer &out = gBench.out();
+  std::memset(out.asSpan().data(), 0, s.blockBytes);
   if (!c.get(s.keys[0], out) ||
-      std::memcmp(out.data(), gValue.data(), s.blockBytes) != 0) {
+      std::memcmp(out.asSpan().data(), gBench.value().asSpan().data(),
+                  s.blockBytes) != 0) {
     state.SkipWithError("GET returned the wrong data");
     return;
   }
-#if KV_PROFILE
-  c.resetStats();
-#endif
   measure(state,
           [&](size_t i) { return c.get(s.keys[i % s.keys.size()], out); });
   state.SetBytesProcessed(state.iterations() * s.blockBytes);
-#if KV_PROFILE
-  profileCounters(state, c.stats());
-#endif
 }
 
 static void bmGetMiss(benchmark::State &state, const Setup &s) {
   KvCache &c = cacheFor(s);
-  std::span<std::byte> out{gOut.data(), s.blockBytes};
+  const KvBuffer &out = gBench.out();
   measure(state,
           [&](size_t i) { return !c.get(s.absent[i % s.absent.size()], out); });
 }
@@ -263,9 +275,10 @@ static void bmPutBatch(benchmark::State &state, const Setup &s, size_t n) {
   KvCache &c = cacheFor(s);
   std::vector<KvCache::PutRequest> reqs(n);
   for (size_t j = 0; j < n; ++j) {
-    std::byte *row = gBatchIn.data() + j * s.blockBytes;
-    std::memcpy(row, gValue.data(), s.blockBytes); // same value as fill()
-    reqs[j].buffer = {row, s.blockBytes};
+    const KvBuffer &row = gBench.batchIn(j);
+    std::memcpy(row.asSpan().data(), gBench.value().asSpan().data(),
+                s.blockBytes); // same value as fill()
+    reqs[j].buffer = &row;
   }
   measurePaired(
       state, s, n,
@@ -276,7 +289,7 @@ static void bmPutBatch(benchmark::State &state, const Setup &s, size_t n) {
       [&] {
         bool ok = true;
         for (const auto &r : reqs)
-          ok = c.put(r.key, r.buffer) && ok;
+          ok = c.put(r.key, *r.buffer) && ok;
         return ok;
       },
       [&] { return allOk(c.put_many(reqs)); });
@@ -291,15 +304,16 @@ static void bmGetBatch(benchmark::State &state, const Setup &s, size_t n) {
       reqs[j].key = s.keys[(i * n + j) % s.keys.size()];
   };
   for (size_t j = 0; j < n; ++j) {
-    std::byte *row = gBatchOut.data() + j * s.blockBytes;
-    std::memset(row, 0, s.blockBytes);
-    reqs[j].buffer = {row, s.blockBytes};
+    const KvBuffer &row = gBench.batchOut(j);
+    std::memset(row.asSpan().data(), 0, s.blockBytes);
+    reqs[j].buffer = &row;
   }
   setKeys(0);
   bool correct = allOk(c.get_many(reqs));
   for (const auto &r : reqs)
-    correct = correct &&
-              std::memcmp(r.buffer.data(), gValue.data(), s.blockBytes) == 0;
+    correct = correct && std::memcmp(r.buffer->asSpan().data(),
+                                     gBench.value().asSpan().data(),
+                                     s.blockBytes) == 0;
   if (!correct) {
     state.SkipWithError("GET returned the wrong data");
     return;
@@ -309,7 +323,7 @@ static void bmGetBatch(benchmark::State &state, const Setup &s, size_t n) {
       [&] {
         bool ok = true;
         for (const auto &r : reqs)
-          ok = c.get(r.key, r.buffer) && ok;
+          ok = c.get(r.key, *r.buffer) && ok;
         return ok;
       },
       [&] { return allOk(c.get_many(reqs)); });
@@ -319,14 +333,6 @@ int main(int argc, char **argv) {
   benchmark::Initialize(&argc, argv);
   if (benchmark::ReportUnrecognizedArguments(argc, argv))
     return 1;
-
-  gValue.resize(
-      *std::max_element(std::begin(kBlockSizes), std::end(kBlockSizes)));
-  gOut.resize(gValue.size());
-  for (size_t j = 0; j < gValue.size(); ++j)
-    gValue[j] = static_cast<std::byte>(j * 31 + 7);
-  gBatchIn.resize(kBatchCounts.back() * kBatchBlockSizes.back());
-  gBatchOut.resize(gBatchIn.size());
 
   std::vector<Setup> setups; // the registered lambdas hold references into it
   for (uint32_t b : kBlockSizes)
@@ -371,5 +377,5 @@ int main(int argc, char **argv) {
 
   benchmark::RunSpecifiedBenchmarks();
   benchmark::Shutdown();
-  gCache.reset();
+  gBench = {};
 }

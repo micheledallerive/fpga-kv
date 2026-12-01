@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <span>
+#include <utility>
 
 namespace detail {
 class KvBufferRegistry {
@@ -62,12 +63,16 @@ public:
   KvBuffer(const KvBuffer &) = delete;
   KvBuffer &operator=(const KvBuffer &) = delete;
 
-  KvBuffer(KvBuffer &&) noexcept = default;
+  // A moved-from KvBuffer is empty (like a moved-from unique_ptr): its span is
+  // empty, so the cache rejects it as unregistered
+  KvBuffer(KvBuffer &&other) noexcept
+      : registry_{std::move(other.registry_)},
+        buffer_{std::exchange(other.buffer_, {})} {}
   KvBuffer &operator=(KvBuffer &&other) noexcept {
     if (this != &other) {
       release();
-      buffer_ = std::move(other.buffer_);
       registry_ = std::move(other.registry_);
+      buffer_ = std::exchange(other.buffer_, {});
     }
     return *this;
   }
@@ -90,6 +95,7 @@ private:
       reg->unmap(buffer_.data());
     }
     registry_.reset();
+    buffer_ = {};
   }
 
   std::weak_ptr<detail::KvBufferRegistry> registry_;

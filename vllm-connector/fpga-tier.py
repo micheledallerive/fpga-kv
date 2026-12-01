@@ -34,6 +34,9 @@ class FPGASecondaryTier(SecondaryTierManager):
         self._cache: KvCache = KvCache(vfid=vfid, cache_bytes=total_memory, block_bytes=self.block_size_bytes)
         # (num_chunks, block_size_bytes) int8 -> uint8 for the binding (noconvert)
         self._primary = np.asarray(primary_kv_view).view(np.uint8)
+        # One registered buffer per CPU-tier chunk; the FPGA DMAs to and from it directly
+        self._bufs = [self._cache.register_buffer(self._primary[c])
+                      for c in range(self._primary.shape[0])]
         self._finished: list[JobResult] = []
         self._batched_mode : bool = batched_mode
 
@@ -65,7 +68,7 @@ class FPGASecondaryTier(SecondaryTierManager):
             data = [(self.generate_key(key), chunk)
                     for key, chunk in zip(job_metadata.keys, job_metadata.chunk_ids)]
             data = [(k, c) for k, c in data if not self._cache.exists(k)]
-            oks = self._cache.put_many([k for k, _ in data], [self._primary[c] for _, c in data])
+            oks = self._cache.put_many([k for k, _ in data], [self._bufs[c] for _, c in data])
             nbytes = oks.count(True) * self.block_size_bytes
             success = all(oks)
         else:
@@ -73,7 +76,7 @@ class FPGASecondaryTier(SecondaryTierManager):
                 kvkey = self.generate_key(key)
                 if self._cache.exists(kvkey):
                     continue
-                if self._cache.put(kvkey, self._primary[chunk]):
+                if self._cache.put(kvkey, self._bufs[chunk]):
                     nbytes += self.block_size_bytes
                 else:
                     success = False
@@ -95,9 +98,9 @@ class FPGASecondaryTier(SecondaryTierManager):
         data = [(key, k, c) for key, k, c in data if k is not None]
 
         if self._batched_mode:
-            oks = self._cache.get_many([k for _, k, _ in data], [self._primary[c] for _, _, c in data])
+            oks = self._cache.get_many([k for _, k, _ in data], [self._bufs[c] for _, _, c in data])
         else:
-            oks = [self._cache.get(k, self._primary[c]) for _, k, c in data]
+            oks = [self._cache.get(k, self._bufs[c]) for _, k, c in data]
 
         loaded = [key for (key, _, _), ok in zip(data, oks) if ok]
         success = len(loaded) == len(job_metadata.keys)

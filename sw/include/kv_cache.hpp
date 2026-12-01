@@ -68,6 +68,16 @@ private:
     return static_cast<Status>(GET_CSR(thread_, Registers::Status));
   }
 
+  // Throws if buf is not registered with this cache (or was moved from) or is
+  // smaller than a block
+  void checkBuffer(const KvBuffer &buf) const {
+    auto span = buf.asSpan();
+    if (!registry_->contains(span.data(), span.size()))
+      throw std::invalid_argument("Unregistered buffer!");
+    if (span.size_bytes() < blockBytes_)
+      throw std::invalid_argument("Span must cover at least block size");
+  }
+
   Status waitWhile(Status pending) const {
     Status s;
     while ((s = getStatus()) == pending) {
@@ -161,6 +171,9 @@ public:
   };
 
   std::vector<bool> put_many(const std::vector<PutRequest> &requests) {
+    // Check every buffer before starting any operation
+    for (const auto &req : requests)
+      checkBuffer(*req.buffer);
     std::vector<bool> ok(requests.size());
     for (size_t i = 0; i < requests.size(); ++i) {
       const auto &[k, b] = requests[i];
@@ -170,10 +183,7 @@ public:
   }
 
   bool put(Key key, const KvBuffer &buf) {
-    if (!registry_->contains(buf.asSpan().data(), buf.asSpan().size()))
-      throw std::invalid_argument("Unregistered buffer!");
-    if (buf.asSpan().size_bytes() < blockBytes_)
-      throw std::invalid_argument("Span must cover at least block size");
+    checkBuffer(buf);
     // std::cerr << "put(" << key << ")" << std::endl;
     startOperation(key, Operations::Put);
     Status first = waitWhile(Status::Busy);
@@ -200,6 +210,9 @@ public:
   };
 
   std::vector<bool> get_many(const std::vector<GetRequest> &requests) {
+    // Check every buffer before starting any operation
+    for (const auto &req : requests)
+      checkBuffer(*req.buffer);
     std::vector<bool> ok(requests.size());
     for (size_t i = 0; i < requests.size(); ++i) {
       const auto &[k, b] = requests[i];
@@ -209,10 +222,7 @@ public:
   }
 
   bool get(Key key, const KvBuffer &buffer) {
-    if (!registry_->contains(buffer.asSpan().data(), buffer.asSpan().size()))
-      throw std::invalid_argument("Unregistered buffer!");
-    if (buffer.asSpan().size_bytes() < blockBytes_)
-      throw std::invalid_argument("Span must cover at least block size");
+    checkBuffer(buffer);
     // std::cerr << "get(" << key << ")" << std::endl;
     thread_.clearCompleted();
     startOperation(key, Operations::Get);

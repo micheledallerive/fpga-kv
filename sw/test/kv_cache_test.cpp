@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <random>
 #include <unordered_map>
 #include <vector>
 
+#include "host_buffer.hpp"
 #include "kv_cache.hpp"
 
 // Test configuration: 2 beats per block, cache sized for all kMaxCacheEntries
@@ -50,6 +52,43 @@ static KvCache &cache() {
   static KvCache c{0, kCacheBytes,
                    kBlockBytes}; // one cThread for the whole process
   return c;
+}
+
+// Registered buffers, reused by every operation: one per request of the
+// largest batch (PutManyEvicts: kAssoc + 8), for each direction
+static constexpr size_t kPoolSize = 64;
+
+struct BufferPool {
+  std::vector<HostBuffer> mem; // declared first: destroyed after the KvBuffers
+  std::vector<KvBuffer> kv;
+
+  explicit BufferPool(size_t n) {
+    mem.reserve(n);
+    kv.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      mem.emplace_back(kBlockBytes);
+      kv.push_back(cache().registerBuffer(mem[i].data(), mem[i].size()));
+    }
+  }
+
+  void write(size_t i, const Value &v) {
+    std::memcpy(mem[i].data(), v.data(), v.size());
+  }
+  Value read(size_t i) const {
+    Value v;
+    std::memcpy(v.data(), mem[i].data(), v.size());
+    return v;
+  }
+};
+
+// Built after cache(), so destroyed before it
+static BufferPool &inPool() {
+  static BufferPool p{kPoolSize};
+  return p;
+}
+static BufferPool &outPool() {
+  static BufferPool p{kPoolSize};
+  return p;
 }
 
 struct Way {
@@ -116,37 +155,43 @@ protected:
     values[k] = v;
   }
   void put(Key k, const Value &v) {
-    ASSERT_TRUE(cache().put(k, v)) << "put key " << k;
+    inPool().write(0, v);
+    ASSERT_TRUE(cache().put(k, inPool().kv[0])) << "put key " << k;
     modelPut(k, v);
   }
   void putMany(const std::vector<Key> &keys, uint32_t version) {
+    ASSERT_LE(keys.size(), kPoolSize);
     std::vector<Value> in;
     for (size_t i = 0; i < keys.size(); ++i)
       in.push_back(makeValue(keys[i], version + i));
     std::vector<KvCache::PutRequest> reqs;
-    for (size_t i = 0; i < keys.size(); ++i)
-      reqs.push_back({keys[i], in[i]});
+    for (size_t i = 0; i < keys.size(); ++i) {
+      inPool().write(i, in[i]);
+      reqs.push_back({keys[i], &inPool().kv[i]});
+    }
     ASSERT_EQ(cache().put_many(reqs), std::vector<bool>(keys.size(), true));
     for (size_t i = 0; i < keys.size(); ++i)
       modelPut(keys[i], in[i]);
   }
   void getMany(const std::vector<Key> &keys) {
+    ASSERT_LE(keys.size(), kPoolSize);
     Value untouched;
     untouched.fill(std::byte{0xA5});
-    std::vector<Value> out(keys.size(), untouched);
     std::vector<KvCache::GetRequest> reqs;
     std::vector<bool> expected;
     for (size_t i = 0; i < keys.size(); ++i) {
-      reqs.push_back({keys[i], out[i]});
+      outPool().write(i, untouched);
+      reqs.push_back({keys[i], &outPool().kv[i]});
       expected.push_back(hitWay(setOf(keys[i]), keys[i]) >= 0);
     }
     ASSERT_EQ(cache().get_many(reqs), expected);
     for (size_t i = 0; i < keys.size(); ++i) {
+      Value out = outPool().read(i);
       if (!expected[i]) {
-        ASSERT_TRUE(out[i] == untouched) << "miss wrote buffer " << i;
+        ASSERT_TRUE(out == untouched) << "miss wrote buffer " << i;
         continue;
       }
-      ASSERT_TRUE(out[i] == values[keys[i]]) << "value of key " << keys[i];
+      ASSERT_TRUE(out == values[keys[i]]) << "value of key " << keys[i];
       size_t s = setOf(keys[i]);
       nru[s] = nruUse(nru[s], hitWay(s, keys[i]));
     }
@@ -184,11 +229,11 @@ protected:
   void get(Key k) {
     size_t s = setOf(k);
     int w = hitWay(s, k);
-    Value out{};
-    bool found = cache().get(k, out);
+    outPool().write(0, Value{});
+    bool found = cache().get(k, outPool().kv[0]);
     ASSERT_EQ(found, w >= 0) << "get key " << k;
     if (found) {
-      ASSERT_EQ(out, values[k]) << "value of key " << k;
+      ASSERT_EQ(outPool().read(0), values[k]) << "value of key " << k;
       nru[s] = nruUse(nru[s], w);
     }
   }
@@ -349,15 +394,49 @@ TEST_F(KvCacheTest, BatchMixedWithSingle) {
 
 TEST_F(KvCacheTest, BatchShortBufferThrows) {
   put(1, makeValue(1, 0));
-  Value v{};
-  std::span<std::byte> whole{v};
-  auto shortSpan = whole.first(kBlockBytes - 1);
-  std::vector<KvCache::PutRequest> puts{{2, whole}, {3, shortSpan}};
-  std::vector<KvCache::GetRequest> gets{{1, whole}, {1, shortSpan}};
+  HostBuffer shortMem{kBlockBytes};
+  KvBuffer shortBuf = cache().registerBuffer(shortMem.data(), kBlockBytes - 1);
+  std::vector<KvCache::PutRequest> puts{{2, &inPool().kv[0]}, {3, &shortBuf}};
+  std::vector<KvCache::GetRequest> gets{{1, &outPool().kv[0]}, {1, &shortBuf}};
   ASSERT_THROW(cache().put_many(puts), std::invalid_argument);
   ASSERT_THROW(cache().get_many(gets), std::invalid_argument);
   exists(2); // nothing was started
   get(1);
+}
+
+TEST_F(KvCacheTest, RegisterOverlapThrows) {
+  if (kBlockBytes % sysconf(_SC_PAGESIZE) != 0)
+    GTEST_SKIP() << "adjacent buffers would share a page";
+  HostBuffer mem{2 * kBlockBytes};
+  {
+    KvBuffer a = cache().registerBuffer(mem.data(), kBlockBytes);
+    ASSERT_THROW(cache().registerBuffer(mem.data(), kBlockBytes),
+                 std::invalid_argument); // same range
+    ASSERT_THROW(cache().registerBuffer(mem.data() + kBlockBytes / 2,
+                                        kBlockBytes),
+                 std::invalid_argument); // partial overlap
+    KvBuffer b = cache().registerBuffer(mem.data() + kBlockBytes,
+                                        kBlockBytes); // adjacent: allowed
+  }
+  // Both were unregistered at the end of the scope: the range registers again
+  KvBuffer a = cache().registerBuffer(mem.data(), kBlockBytes);
+  Value v = makeValue(5, 0);
+  std::memcpy(mem.data(), v.data(), kBlockBytes);
+  ASSERT_TRUE(cache().put(5, a));
+  modelPut(5, v);
+  get(5);
+}
+
+TEST_F(KvCacheTest, MovedBufferStaysRegistered) {
+  HostBuffer mem{kBlockBytes};
+  KvBuffer a = cache().registerBuffer(mem.data(), kBlockBytes);
+  KvBuffer b = std::move(a);
+  Value v = makeValue(9, 0);
+  std::memcpy(mem.data(), v.data(), kBlockBytes);
+  ASSERT_THROW(cache().put(9, a), std::invalid_argument); // moved-from is empty
+  ASSERT_TRUE(cache().put(9, b));
+  modelPut(9, v);
+  get(9);
 }
 
 TEST_F(KvCacheTest, PutManyEvicts) {
