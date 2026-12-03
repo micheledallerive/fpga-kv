@@ -38,6 +38,12 @@ static constexpr size_t kHbmBudget = size_t{7} << 30;
 static constexpr size_t kMaxKeys = 4096;
 static constexpr uint64_t kMult = 0x9E3779B97F4A7C15ull; // kv_hash MULT
 
+// kv_hash: the top 32 bits of key * MULT, scaled to [0, sets)
+static size_t setOf(Key k, size_t sets) {
+  uint64_t h = (k * kMult) >> 32;
+  return (h * sets) >> 32;
+}
+
 // Single calls vs one batch call
 static constexpr std::array<size_t, 6> kBatchBlockSizes{
     4096, 65536, 1 << 20, 8 << 20, 16 << 20, 36 << 20};
@@ -45,7 +51,7 @@ static constexpr std::array<size_t, 3> kBatchCounts{1, 4, 16};
 
 struct Setup {
   uint32_t blockBytes;
-  unsigned setBits;
+  size_t sets;
   size_t cacheBytes;
   std::vector<Key> keys; // resident, at most kAssoc / 2 per set: never evicted
   std::vector<Key> absent; // never put
@@ -55,15 +61,14 @@ static Setup makeSetup(uint32_t blockBytes) {
   Setup s{blockBytes, 0, 0, {}, {}};
   // Same set count as the KvCache constructor; allocate exactly what the sets
   // use
-  s.setBits = std::min(flog2(kHbmBudget / (size_t{blockBytes} * kAssoc)),
-                       flog2(kMaxCacheEntries / kAssoc));
-  size_t sets = size_t{1} << s.setBits;
-  s.cacheBytes = sets * kAssoc * blockBytes;
+  s.sets = std::min(kHbmBudget / (size_t{blockBytes} * kAssoc),
+                    kMaxCacheEntries / kAssoc);
+  s.cacheBytes = s.sets * kAssoc * blockBytes;
 
-  size_t n = std::min(sets * kAssoc / 2, kMaxKeys);
-  std::vector<size_t> perSet(sets, 0);
+  size_t n = std::min(s.sets * kAssoc / 2, kMaxKeys);
+  std::vector<size_t> perSet(s.sets, 0);
   for (Key k = 1; s.keys.size() < n; ++k) {
-    size_t set = (k * kMult) >> (64 - s.setBits);
+    size_t set = setOf(k, s.sets);
     if (perSet[set] < kAssoc / 2) {
       ++perSet[set];
       s.keys.push_back(k);

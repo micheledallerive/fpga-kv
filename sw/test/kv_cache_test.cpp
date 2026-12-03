@@ -12,24 +12,23 @@
 #include "buffers.hpp"
 #include "kv_cache.hpp"
 
-// Test configuration: 2 beats per block, cache sized for all kMaxCacheEntries
+// Test configuration: a set count that is not a power of two (30 sets in
+// simulation, 62 on hardware), so the model checks kv_hash's set mapping
 #if EN_SIM
 #define KV_TEST_BLOCK_BYTES (1024 * 8)
-#define KV_TEST_ENTRIES (1024)
+#define KV_TEST_ENTRIES (30 * 32)
 #else
 #define KV_TEST_BLOCK_BYTES (4 * 1024 * 1024)
-#define KV_TEST_ENTRIES (2 * 1024)
+#define KV_TEST_ENTRIES (62 * 32)
 #endif
 static constexpr uint32_t kBlockBytes = KV_TEST_BLOCK_BYTES;
 static constexpr size_t kCacheBytes = size_t{KV_TEST_ENTRIES} * kBlockBytes;
 
-// Same set count as the KvCache constructor writes to SetBits
-static constexpr unsigned kSetBits =
-    std::min(flog2(kCacheBytes / (kBlockBytes * kAssoc)),
-             flog2(kMaxCacheEntries / kAssoc));
-static constexpr size_t kSets = size_t{1} << kSetBits;
+// Same set count as the KvCache constructor writes to NumSets
+static constexpr size_t kSets = std::min(kCacheBytes / (kBlockBytes * kAssoc),
+                                         kMaxCacheEntries / kAssoc);
 
-// Must match kv_hash (MULT, top set_bits bits)
+// Must match kv_hash (MULT, top 32 bits scaled to [0, kSets))
 static constexpr uint64_t kMult = 0x9E3779B97F4A7C15ull;
 static_assert(kAssoc == 32, "NRU bits are modelled as uint32_t");
 
@@ -45,7 +44,10 @@ static constexpr unsigned kWrappedTicks = 80;
 
 using Value = std::vector<std::byte>;
 
-static size_t setOf(Key k) { return (k * kMult) >> (64 - kSetBits); }
+static size_t setOf(Key k) {
+  uint64_t h = (k * kMult) >> 32;
+  return (h * kSets) >> 32;
+}
 
 // First n keys (from 0 upward) whose set is in [0, nSets)
 static std::vector<Key> keysInSets(size_t nSets, size_t n) {

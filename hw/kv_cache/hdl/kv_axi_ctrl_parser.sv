@@ -12,7 +12,7 @@ module kv_ctrl_slave (
     output logic [VADDR_BITS-1:0] mem_addr,
     output logic [PID_BITS-1:0] tid,
     output logic [BLOCK_BYTES_BITS-1:0] block_bytes,
-    output logic [KV_CACHE_MAX_SETS_BITS_BITS - 1:0] set_bits,
+    output logic [KV_CACHE_MAX_SETS_BITS:0] num_sets,
     output logic [63:0] pin_granularity,
     output kv_request_metadata_t req_metadata,
 
@@ -55,7 +55,7 @@ localparam integer REG_STATUS = 2;
 localparam integer REG_HBM_ADDR = 3;
 localparam integer REG_CTID = 4;
 localparam integer REG_BLOCK_BYTES = 5;
-localparam integer REG_SET_BITS = 6;
+localparam integer REG_NUM_SETS = 6;
 localparam integer REG_PIN_GRANULARITY = 7; // How many ticks a single "pin period" is
 localparam integer REQ_REQ_METADATA = 8;
 
@@ -100,7 +100,7 @@ always_comb begin
   mem_addr = registers[REG_HBM_ADDR][VADDR_BITS-1:0];
   tid = registers[REG_CTID][PID_BITS-1:0];
   block_bytes = registers[REG_BLOCK_BYTES][BLOCK_BYTES_BITS-1:0];
-  set_bits = registers[REG_SET_BITS][KV_CACHE_MAX_SETS_BITS_BITS-1:0];
+  num_sets = registers[REG_NUM_SETS][KV_CACHE_MAX_SETS_BITS:0];
   pin_granularity = registers[REG_PIN_GRANULARITY];
   req_metadata = kv_request_metadata_t'(registers[REQ_REQ_METADATA][$bits(kv_request_metadata_t)-1:0]);
 end

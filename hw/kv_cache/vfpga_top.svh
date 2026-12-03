@@ -9,7 +9,7 @@ kv_status_t  status;
 logic [VADDR_BITS-1:0] mem_addr; // HBM address of the cache
 logic [PID_BITS-1:0] tid; // Coyote thread ID
 logic [BLOCK_BYTES_BITS-1:0] block_bytes;
-logic [KV_CACHE_MAX_SETS_BITS_BITS - 1:0] set_bits;
+logic [KV_CACHE_MAX_SETS_BITS:0] num_sets;
 logic [63:0] pin_granularity;
 kv_request_metadata_t req_metadata;
 
@@ -23,7 +23,7 @@ kv_ctrl_slave inst_ctrl (
     .mem_addr    (mem_addr),
     .tid         (tid),
     .block_bytes (block_bytes),
-    .set_bits    (set_bits),
+    .num_sets    (num_sets),
     .pin_granularity (pin_granularity),
     .req_metadata (req_metadata),
     .status      (status)
@@ -39,7 +39,7 @@ kv_cache inst_cache (
     .mem_addr    (mem_addr),
     .tid         (tid),
     .block_bytes (block_bytes),
-    .set_bits    (set_bits),
+    .num_sets    (num_sets),
     .pin_granularity (pin_granularity),
     .req_metadata (req_metadata),
     .status      (status),

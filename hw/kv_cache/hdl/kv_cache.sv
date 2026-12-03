@@ -9,7 +9,7 @@ module kv_cache (
     input  kv_key_t cmd_key,
     input  logic [VADDR_BITS-1:0] mem_addr,
     input  logic [BLOCK_BYTES_BITS-1:0] block_bytes,
-    input  logic [KV_CACHE_MAX_SETS_BITS_BITS - 1:0] set_bits,
+    input  logic [KV_CACHE_MAX_SETS_BITS:0] num_sets,
     input  logic [63:0] pin_granularity,
     input  kv_request_metadata_t req_metadata,
     input  logic [PID_BITS-1:0] tid,
@@ -112,7 +112,7 @@ kv_hash hashing (
   .in_valid(hash_in_valid),
   .in_data(key_C),
   .out_data(key_index),
-  .out_bits(set_bits),
+  .num_sets(num_sets),
   .out_valid(hash_out_valid)
 );
 

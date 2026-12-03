@@ -3,6 +3,7 @@
 #include "coyote/cDefs.hpp"
 #include "coyote/cOps.hpp"
 #include "kv_buffer.hpp"
+#include <algorithm>
 #include <bit>
 #include <boost/preprocessor/tuple/rem.hpp>
 #include <coyote/cThread.hpp>
@@ -12,14 +13,6 @@
 #include <stdexcept>
 #include <sys/mman.h>
 #include <unistd.h>
-
-namespace {
-constexpr unsigned flog2(unsigned long long n) {
-  if (n == 0)
-    throw "flog2(0) is undefined";
-  return std::bit_width(n) - 1;
-}
-} // namespace
 
 using Key = uint64_t;
 static inline constexpr size_t kCardChannels = 2;
@@ -42,7 +35,6 @@ class KvCache {
 private:
   static inline constexpr size_t kMaxSets = kMaxCacheEntries / kAssoc;
   static_assert(kMaxSets > 0);
-  static inline constexpr size_t kMaxSetsBits = flog2(kMaxSets);
 
   enum class Registers : uint32_t {
     Control = 0,
@@ -51,7 +43,7 @@ private:
     HBMAddr,
     Ctid,
     BlockBytes,
-    SetBits,
+    NumSets,
     PinGranularity,
     ReqMetadata
   };
@@ -129,14 +121,11 @@ public:
                                   std::to_string(kMaxBlockBytesBits) + " bits");
     }
 
-    uint64_t sets = cacheBytes / (blockBytes * kAssoc);
+    // Any set count works, not only powers of two
+    size_t sets = std::min(cacheBytes / (blockBytes * kAssoc), kMaxSets);
     if (sets == 0)
       throw std::invalid_argument(
           "HBM cannot fit a single set, increase cacheBytes");
-
-    int setBits = flog2(sets);
-    if (setBits > kMaxSetsBits)
-      setBits = kMaxSetsBits;
 
     hmem_ = initHBM(cacheBytes);
     if (hmem_ == nullptr) {
@@ -146,7 +135,7 @@ public:
     SET_CSR(thread_, Registers::Ctid, thread_.getCtid());
 
     SET_CSR(thread_, Registers::BlockBytes, blockBytes);
-    SET_CSR(thread_, Registers::SetBits, setBits);
+    SET_CSR(thread_, Registers::NumSets, sets);
 
     SET_CSR(thread_, Registers::PinGranularity, kPinGranularity);
 

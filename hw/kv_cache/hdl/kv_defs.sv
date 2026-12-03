@@ -35,7 +35,6 @@ package kvDefs;
 
   localparam integer KV_CACHE_MAX_SETS = KV_CACHE_MAX_ENTRIES / KV_CACHE_ASSOC;
   localparam integer KV_CACHE_MAX_SETS_BITS = $clog2(KV_CACHE_MAX_SETS);
-  localparam integer KV_CACHE_MAX_SETS_BITS_BITS = $clog2(KV_CACHE_MAX_SETS_BITS + 1);
 
   typedef struct packed {
     logic [KV_CACHE_MAX_SETS_BITS-1:0]  set;
