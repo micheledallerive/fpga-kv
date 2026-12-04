@@ -92,7 +92,7 @@ logic [RAM_ADDR_BITS-1:0] scrub_set;
 logic [RAM_ADDR_BITS-1:0] scrub_set_C;
 
 always_comb begin
-  ready = state == S_IDLE;
+  ready = state == S_IDLE && !scrub_valid;
   scrub_ready = state == S_IDLE;
   lookup_req.ready = state == S_IDLE && !scrub_valid;
   wr.ready = state == S_IDLE && !lookup_req.valid && !scrub_valid;
@@ -303,3 +303,4 @@ end
 
 
 endmodule
+
