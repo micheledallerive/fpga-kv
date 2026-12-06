@@ -86,12 +86,11 @@ always_ff @(posedge aclk) begin
     if (aresetn == 1'b0) begin axi_rdata <= '0; end
     else if (ctrl_reg_rden) begin
         axi_rdata <= '0;
-        case (axi_araddr[ADDR_LSB+:ADDR_MSB])
-            REG_KEY: axi_rdata <= cmd_key;
-            REG_STATUS: axi_rdata[2:0] <= status;
-            default: ;
-        endcase 
-    end 
+        if (axi_araddr[ADDR_LSB+:ADDR_MSB] == REG_STATUS)
+            axi_rdata[2:0] <= status;
+        else if (axi_araddr[ADDR_LSB+:ADDR_MSB] < N_REGS)
+            axi_rdata <= registers[axi_araddr[ADDR_LSB+:ADDR_MSB]];
+    end
 end
 
 always_comb begin

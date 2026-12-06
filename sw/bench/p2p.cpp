@@ -33,6 +33,8 @@
 #error "This benchmark needs a GPU: build with EN_ROCM"
 #endif
 
+using namespace kvcache;
+
 static constexpr std::array<uint32_t, 6> kBlockSizes{
     64 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20, 36 << 20};
 
@@ -87,7 +89,7 @@ struct Rig {
   unsigned seed = 0;                  // key j holds the pattern seed + j
 
   explicit Rig(uint32_t bs)
-      : blockBytes{bs}, cache{0, size_t{kAssoc} * bs, bs} {
+      : blockBytes{bs}, cache{KvCache::owned(0, size_t{kAssoc} * bs, bs)} {
     gpu.reserve(kBatch);
     gpuKv.reserve(kBatch);
     for (size_t j = 0; j < kBatch; ++j) {

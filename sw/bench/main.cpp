@@ -17,6 +17,8 @@
 
 static constexpr size_t MiB = 1024 * 1024;
 
+using namespace kvcache;
+
 // Sweep: one KvCache per block size, HBM capped at kHbmBudget (needs that much
 // free 2 MiB hugepages on the host)
 static constexpr std::array<size_t, 15> kBlockSizes{64 * kCardChannels,
@@ -117,7 +119,8 @@ static KvCache &cacheFor(const Setup &s) {
   if (gBenchBlockBytes != s.blockBytes) {
     gBench = {}; // unmap and free the previous buffers and cache first
     gBenchBlockBytes = 0;
-    gBench.cache = std::make_unique<KvCache>(0, s.cacheBytes, s.blockBytes);
+    gBench.cache = std::make_unique<KvCache>(
+        KvCache::owned(0, s.cacheBytes, s.blockBytes));
 
     bool batched = std::find(kBatchBlockSizes.begin(), kBatchBlockSizes.end(),
                              s.blockBytes) != kBatchBlockSizes.end();

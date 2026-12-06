@@ -7,7 +7,7 @@
 #include <span>
 #include <utility>
 
-namespace detail {
+namespace kvcache::detail {
 class KvBufferRegistry {
 private:
   coyote::cThread *cthread_{nullptr};
@@ -54,8 +54,9 @@ public:
     cthread_ = nullptr;
   }
 };
-} // namespace detail
+} // namespace kvcache::detail
 
+namespace kvcache {
 class KvCache;
 
 class KvBuffer {
@@ -101,3 +102,4 @@ private:
   std::weak_ptr<detail::KvBufferRegistry> registry_;
   std::span<std::byte> buffer_;
 };
+} // namespace kvcache

@@ -1,77 +1,88 @@
 #pragma once
 
-#include "coyote/cDefs.hpp"
 #include "coyote/cOps.hpp"
+#include "file_lock.hpp"
 #include "kv_buffer.hpp"
+#include "kv_defs.hpp"
 #include <algorithm>
 #include <bit>
 #include <boost/preprocessor/tuple/rem.hpp>
 #include <coyote/cThread.hpp>
 #include <cstring>
 #include <linux/mman.h>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <sys/mman.h>
+#include <type_traits>
 #include <unistd.h>
 
+namespace kvcache {
+
 using Key = uint64_t;
-static inline constexpr size_t kCardChannels = 2;
-static inline constexpr size_t kAssoc = 32;
-static inline constexpr size_t kMaxCacheEntries = 1024 * 64;
-static inline constexpr size_t kMaxBlockBytesBits = 28;
 
-static inline constexpr size_t kMapChunk = coyote::MAX_TRANSFER_SIZE;
-// 250k / 250MHz = 1ms, lease lasts 32 pin ticks = 32 ms
-static inline constexpr size_t kPinGranularity = 250'000;
+namespace detail {
 
-#define SET_CSR(thread, reg, value)                                            \
-  do {                                                                         \
-    thread.setCSR(static_cast<uint64_t>(value), static_cast<uint32_t>(reg));   \
-  } while (0)
-
-#define GET_CSR(thread, reg) thread.getCSR(static_cast<uint32_t>(reg))
+inline uint64_t getCsr(const coyote::cThread &thread, detail::Registers reg) {
+  return thread.getCSR(static_cast<uint32_t>(reg));
+}
+template <typename T>
+  requires std::integral<T> || std::is_enum_v<T>
+inline void setCsr(coyote::cThread &thread, detail::Registers reg, T val) {
+  thread.setCSR(static_cast<uint64_t>(val), static_cast<uint32_t>(reg));
+}
+} // namespace detail
 
 class KvCache {
 private:
-  static inline constexpr size_t kMaxSets = kMaxCacheEntries / kAssoc;
+  using Registers = detail::Registers;
+  using Operations = detail::Operations;
+  using Status = detail::Status;
+
+  static constexpr size_t kMapChunk = coyote::MAX_TRANSFER_SIZE;
+  static constexpr size_t kMaxSets = kMaxCacheEntries / kAssoc;
   static_assert(kMaxSets > 0);
+  static constexpr uint32_t kFpgaDevice = 0;
 
-  enum class Registers : uint32_t {
-    Control = 0,
-    Key,
-    Status,
-    HBMAddr,
-    Ctid,
-    BlockBytes,
-    NumSets,
-    PinGranularity,
-    ReqMetadata
-  };
-
-  struct RequestMetadata {
-    uint64_t pin : 1;
-    uint64_t reserved : 63;
-  };
-  static_assert(sizeof(RequestMetadata) == sizeof(uint64_t));
-
-  enum class Operations : uint32_t { Put = 1, Get, Exists, Remove, Clear };
-  enum class Status : uint32_t { Busy = 0, Ok, Full, DataTransfer, Miss };
-
-  mutable coyote::cThread thread_;
+  std::unique_ptr<coyote::cThread> thread_;
   uint32_t blockBytes_;
   size_t cacheBytes_;
   void *hmem_;
   std::shared_ptr<detail::KvBufferRegistry> registry_;
+  std::optional<detail::FileLock> ownerLock_{std::nullopt};
 
+private:
   void startOperation(Key key, Operations op,
-                      RequestMetadata metadata = {}) const {
-    SET_CSR(thread_, Registers::Key, key);
-    SET_CSR(thread_, Registers::ReqMetadata, std::bit_cast<uint64_t>(metadata));
-    SET_CSR(thread_, Registers::Control, op);
+                      detail::RequestMetadata metadata = {}) const {
+    setCsr(*thread_, Registers::Key, key);
+    setCsr(*thread_, Registers::ReqMetadata, std::bit_cast<uint64_t>(metadata));
+    setCsr(*thread_, Registers::Control, op);
   }
-
-  Status getStatus() const {
-    return static_cast<Status>(GET_CSR(thread_, Registers::Status));
+  inline Status getStatus() const {
+    return static_cast<Status>(getCsr(*thread_, Registers::Status));
+  }
+  inline Status waitWhile(Status pending) const {
+    Status s;
+    while ((s = getStatus()) == pending) {
+    }
+    return s;
+  }
+  static inline void *initHBM(coyote::cThread &thread, size_t allocBytes) {
+    void *mem =
+        mmap(nullptr, allocBytes, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
+    if (mem == MAP_FAILED)
+      return nullptr;
+    memset(mem, 0, allocBytes);
+    for (size_t off = 0; off < allocBytes; off += kMapChunk) {
+      char *chunk = static_cast<char *>(mem) + off;
+      size_t len = std::min(kMapChunk, allocBytes - off);
+      thread.userMap(chunk, len); // own driver entry, own HBM block
+      coyote::syncSg sg = {.addr = chunk, .len = len};
+      thread.invoke(coyote::CoyoteOper::LOCAL_OFFLOAD,
+                    sg); // starts at the entry start (MMU-02)
+    }
+    return mem;
   }
 
   // Throws if buf is not registered with this cache (or was moved from) or is
@@ -84,36 +95,23 @@ private:
       throw std::invalid_argument("Span must cover at least block size");
   }
 
-  Status waitWhile(Status pending) const {
-    Status s;
-    while ((s = getStatus()) == pending) {
+  explicit KvCache(std::unique_ptr<coyote::cThread> thread, size_t cacheBytes,
+                   uint32_t blockBytes, void *hmem, bool owned,
+                   std::optional<detail::FileLock> ownerLock)
+      : thread_{std::move(thread)}, blockBytes_{blockBytes},
+        cacheBytes_{cacheBytes}, hmem_{hmem},
+        registry_{std::make_shared<detail::KvBufferRegistry>(thread_.get())},
+        ownerLock_{std::move(ownerLock)} {
+    if (owned) {
+      assert(ownerLock_.has_value());
+      if (!clear())
+        throw std::runtime_error("KvCache clear failed");
+      ownerLock_->markReady();
     }
-    return s;
-  }
-
-  void *initHBM(size_t allocBytes) const {
-    void *mem =
-        mmap(nullptr, allocBytes, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
-    if (mem == MAP_FAILED)
-      return nullptr;
-    memset(mem, 0, allocBytes);
-    for (size_t off = 0; off < allocBytes; off += kMapChunk) {
-      char *chunk = static_cast<char *>(mem) + off;
-      size_t len = std::min(kMapChunk, allocBytes - off);
-      thread_.userMap(chunk, len); // own driver entry, own HBM block
-      coyote::syncSg sg = {.addr = chunk, .len = len};
-      thread_.invoke(coyote::CoyoteOper::LOCAL_OFFLOAD,
-                     sg); // starts at the entry start (MMU-02)
-    }
-    return mem;
   }
 
 public:
-  explicit KvCache(int32_t vfid, size_t cacheBytes, uint32_t blockBytes)
-      : thread_{vfid, getpid()}, blockBytes_{blockBytes},
-        cacheBytes_{cacheBytes}, hmem_{nullptr},
-        registry_{std::make_shared<detail::KvBufferRegistry>(&thread_)} {
+  static KvCache owned(int32_t vfid, size_t cacheBytes, uint32_t blockBytes) {
     if (blockBytes == 0 || blockBytes % (64 * kCardChannels) != 0 ||
         blockBytes >= (1ULL << kMaxBlockBytesBits)) {
       throw std::invalid_argument("Block bytes must be > 0, a multiple of 64 * "
@@ -121,36 +119,68 @@ public:
                                   std::to_string(kMaxBlockBytesBits) + " bits");
     }
 
+    auto ownerLock = detail::FileLock::acquire(vfid, kFpgaDevice);
+
     // Any set count works, not only powers of two
     size_t sets = std::min(cacheBytes / (blockBytes * kAssoc), kMaxSets);
     if (sets == 0)
       throw std::invalid_argument(
           "HBM cannot fit a single set, increase cacheBytes");
 
-    hmem_ = initHBM(cacheBytes);
-    if (hmem_ == nullptr) {
+    auto thread =
+        std::make_unique<coyote::cThread>(vfid, getpid(), kFpgaDevice);
+
+    void *hmem = initHBM(*thread, cacheBytes);
+    if (hmem == nullptr) {
       throw std::runtime_error("Could not allocate HBM");
     }
-    SET_CSR(thread_, Registers::HBMAddr, reinterpret_cast<uintptr_t>(hmem_));
-    SET_CSR(thread_, Registers::Ctid, thread_.getCtid());
+    setCsr(*thread, Registers::HBMAddr, reinterpret_cast<uintptr_t>(hmem));
+    setCsr(*thread, Registers::Ctid, thread->getCtid());
 
-    SET_CSR(thread_, Registers::BlockBytes, blockBytes);
-    SET_CSR(thread_, Registers::NumSets, sets);
+    setCsr(*thread, Registers::BlockBytes, blockBytes);
+    setCsr(*thread, Registers::NumSets, sets);
 
-    SET_CSR(thread_, Registers::PinGranularity, kPinGranularity);
+    setCsr(*thread, Registers::PinGranularity, kPinGranularity);
 
-    clear();
+    return KvCache{std::move(thread),   cacheBytes, blockBytes, hmem, true,
+                   std::move(ownerLock)};
   }
-  ~KvCache() {
-    registry_->close();
 
-    for (size_t off = 0; off < cacheBytes_; off += kMapChunk)
-      thread_.userUnmap(static_cast<char *>(hmem_) + off);
-    munmap(hmem_, cacheBytes_);
+  static KvCache attach(int32_t vfid,
+                        std::optional<uint32_t> blockBytesOpt = std::nullopt) {
+    if (!detail::FileLock::ownerReady(vfid, kFpgaDevice)) {
+      throw std::runtime_error("There is no ready KvCache owner");
+    }
+
+    auto thread =
+        std::make_unique<coyote::cThread>(vfid, getpid(), kFpgaDevice);
+    uint32_t blockBytes =
+        blockBytesOpt.value_or(detail::getCsr(*thread, Registers::BlockBytes));
+
+    return KvCache(std::move(thread), 0, blockBytes, nullptr, false,
+                   std::nullopt);
   }
 
   KvCache(const KvCache &) = delete;
   KvCache &operator=(const KvCache &) = delete;
+  KvCache(KvCache &&other) noexcept
+      : thread_{std::move(other.thread_)}, blockBytes_{other.blockBytes_},
+        cacheBytes_{other.cacheBytes_},
+        hmem_{std::exchange(other.hmem_, nullptr)},
+        registry_{std::move(other.registry_)},
+        ownerLock_{std::exchange(other.ownerLock_, std::nullopt)} {}
+  KvCache &operator=(KvCache &&) = delete;
+
+  ~KvCache() {
+    if (!registry_) // moved-from
+      return;
+    registry_->close();
+    if (hmem_ != nullptr) {
+      for (size_t off = 0; off < cacheBytes_; off += kMapChunk)
+        thread_->userUnmap(static_cast<char *>(hmem_) + off);
+      munmap(hmem_, cacheBytes_);
+    }
+  }
 
   KvBuffer registerBuffer(void *ptr, size_t size) {
     if (size == 0)
@@ -160,7 +190,8 @@ public:
 
   bool exists(Key key, bool pin = false) const {
     // std::cerr << "exists(" << key << ")" << std::endl;
-    startOperation(key, Operations::Exists, RequestMetadata{.pin = pin});
+    startOperation(key, Operations::Exists,
+                   detail::RequestMetadata{.pin = pin});
     return waitWhile(Status::Busy) == Status::Ok;
   }
 
@@ -201,7 +232,7 @@ public:
     }
 
     coyote::localSg sg = {.addr = buf.asSpan().data(), .len = blockBytes_};
-    thread_.invoke(coyote::CoyoteOper::LOCAL_READ, sg);
+    thread_->invoke(coyote::CoyoteOper::LOCAL_READ, sg);
     Status last = waitWhile(Status::DataTransfer);
 
     if (last != Status::Ok) {
@@ -231,14 +262,14 @@ public:
   bool get(Key key, const KvBuffer &buffer) {
     checkBuffer(buffer);
     // std::cerr << "get(" << key << ")" << std::endl;
-    thread_.clearCompleted();
+    thread_->clearCompleted();
     startOperation(key, Operations::Get);
     if (waitWhile(Status::Busy) == Status::Miss)
       return false;
 
     coyote::localSg sg = {.addr = buffer.asSpan().data(), .len = blockBytes_};
-    thread_.invoke(coyote::CoyoteOper::LOCAL_WRITE, sg);
-    while (thread_.checkCompleted(coyote::CoyoteOper::LOCAL_WRITE) != 1) {
+    thread_->invoke(coyote::CoyoteOper::LOCAL_WRITE, sg);
+    while (thread_->checkCompleted(coyote::CoyoteOper::LOCAL_WRITE) != 1) {
     }
 
     return waitWhile(Status::DataTransfer) == Status::Ok;
@@ -246,7 +277,9 @@ public:
 
   bool clear() {
     std::cerr << "clear()" << std::endl;
-    SET_CSR(thread_, Registers::Control, Operations::Clear);
+    setCsr(*thread_, Registers::Control, Operations::Clear);
     return waitWhile(Status::Busy) == Status::Ok;
   }
 };
+
+} // namespace kvcache

@@ -6,6 +6,8 @@
 #include <optional>
 #include <stdexcept>
 
+using namespace kvcache;
+
 static constexpr size_t kBlockSize = 36 * 1024 * 1024;
 static constexpr size_t kCacheSize = 16ULL * 1024 * 1024 * 1024;
 
@@ -36,7 +38,7 @@ struct Markers {
 
 struct TestCache {
   // Initialized top to bottom: buffers must exist before they're registered.
-  KvCache cache{0, kCacheSize, kBlockSize};
+  KvCache cache = KvCache::owned(0, kCacheSize, kBlockSize);
   TestBuffer in = makeBuffer(), out = makeBuffer();
   KvBuffer inKv = cache.registerBuffer(in.data(), in.size());
   KvBuffer outKv = cache.registerBuffer(out.data(), out.size());

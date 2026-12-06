@@ -12,6 +12,8 @@
 #include "buffers.hpp"
 #include "kv_cache.hpp"
 
+using namespace kvcache;
+
 // Test configuration: a set count that is not a power of two (30 sets in
 // simulation, 62 on hardware), so the model checks kv_hash's set mapping
 #if EN_SIM
@@ -25,8 +27,8 @@ static constexpr uint32_t kBlockBytes = KV_TEST_BLOCK_BYTES;
 static constexpr size_t kCacheBytes = size_t{KV_TEST_ENTRIES} * kBlockBytes;
 
 // Same set count as the KvCache constructor writes to NumSets
-static constexpr size_t kSets = std::min(kCacheBytes / (kBlockBytes * kAssoc),
-                                         kMaxCacheEntries / kAssoc);
+static constexpr size_t kSets =
+    std::min(kCacheBytes / (kBlockBytes * kAssoc), kMaxCacheEntries / kAssoc);
 
 // Must match kv_hash (MULT, top 32 bits scaled to [0, kSets))
 static constexpr uint64_t kMult = 0x9E3779B97F4A7C15ull;
@@ -67,8 +69,8 @@ static Value makeValue(Key key, uint32_t version) {
 }
 
 static KvCache &cache() {
-  static KvCache c{0, kCacheBytes,
-                   kBlockBytes}; // one cThread for the whole process
+  static KvCache c =
+      KvCache::owned(0, kCacheBytes, kBlockBytes); // one cThread for the whole process
   return c;
 }
 

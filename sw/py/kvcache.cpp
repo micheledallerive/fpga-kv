@@ -2,6 +2,8 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+using namespace kvcache;
+
 namespace py = pybind11;
 
 static std::span<std::byte> asBytes(const py::buffer &b) {
@@ -34,7 +36,7 @@ PYBIND11_MODULE(kvcache, m) {
           "size", [](const KvBuffer &b) { return b.asSpan().size(); });
 
   py::class_<KvCache>(m, "KvCache")
-      .def(py::init<int32_t, size_t, uint32_t>(), py::arg("vfid"),
+      .def(py::init(&kvcache::KvCache::owned), py::arg("vfid"),
            py::arg("cache_bytes"), py::arg("block_bytes"))
       // Host memory exposing the buffer protocol (numpy, memoryview). The
       // KvBuffer keeps the Python object alive.

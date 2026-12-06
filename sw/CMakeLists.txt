@@ -17,10 +17,13 @@ else()
   add_subdirectory(${CYT_DIR}/sw ${CMAKE_BINARY_DIR}/coyote)
 endif()
 
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBBSD REQUIRED IMPORTED_TARGET libbsd)
+
 # Header-only host library: kv_cache.hpp + Coyote
 add_library(kv_cache INTERFACE)
 target_include_directories(kv_cache INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(kv_cache INTERFACE Coyote)
+target_link_libraries(kv_cache INTERFACE Coyote PkgConfig::LIBBSD)
 if(EN_SIM)
   target_compile_definitions(kv_cache INTERFACE EN_SIM)
 endif()
@@ -51,17 +54,20 @@ add_custom_command(TARGET kvcache POST_BUILD
 )
 target_link_libraries(kvcache PRIVATE kv_cache)
 
-add_executable(kv_example src/main.cpp)
-target_link_libraries(kv_example PRIVATE kv_cache)
+# Every <dir>/X.cpp becomes the executable <prefix>X, linked to kv_cache and
+# to any extra libraries passed after the prefix
+function(add_programs dir prefix)
+  file(GLOB srcs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${dir}/*.cpp)
+  if(NOT EN_ROCM)
+    list(FILTER srcs EXCLUDE REGEX "/bench/p2p\\.cpp$")
+  endif()
+  foreach(src ${srcs})
+    get_filename_component(name ${src} NAME_WE)
+    add_executable(${prefix}${name} ${src})
+    target_link_libraries(${prefix}${name} PRIVATE kv_cache ${ARGN})
+  endforeach()
+endfunction()
 
-add_executable(kv_cache_test test/kv_cache_test.cpp)
-target_link_libraries(kv_cache_test PRIVATE kv_cache GTest::gtest_main)
-
-add_executable(kv_cache_bench bench/main.cpp)
-target_link_libraries(kv_cache_bench PRIVATE kv_cache benchmark::benchmark)
-
-if (EN_ROCM)
-  add_executable(kv_cache_p2p_bench bench/p2p.cpp)
-  target_link_libraries(kv_cache_p2p_bench PRIVATE kv_cache benchmark::benchmark)
-endif()
-
+add_programs(src "")
+add_programs(test "test-" GTest::gtest_main)
+add_programs(bench "bench-" benchmark::benchmark)
