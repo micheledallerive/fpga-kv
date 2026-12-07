@@ -80,7 +80,7 @@ static std::string mismatch(std::span<const std::byte> b, unsigned seed) {
 // goes with key j) and two bounce buffers, all registered with the cache.
 struct Rig {
   uint32_t blockBytes;
-  KvCache cache;
+  std::unique_ptr<KvCache> cache;
   std::vector<GpuBuffer> gpu;
   std::vector<HostBuffer> host;
   std::vector<KvBuffer> gpuKv, hostKv; // destroyed before the buffers above
@@ -94,7 +94,7 @@ struct Rig {
     gpuKv.reserve(kBatch);
     for (size_t j = 0; j < kBatch; ++j) {
       gpu.emplace_back(bs);
-      gpuKv.push_back(cache.registerBuffer(gpu[j].data(), gpu[j].size()));
+      gpuKv.push_back(cache->registerBuffer(gpu[j].data(), gpu[j].size()));
     }
 
     host.reserve(2);
@@ -104,7 +104,7 @@ struct Rig {
       // Pinned for HIP as well: from pageable memory hipMemcpy goes through
       // HIP's own staging buffer and hipMemcpyAsync doesn't overlap.
       hipCheck(hipHostRegister(host[b].data(), bs, hipHostRegisterDefault));
-      hostKv.push_back(cache.registerBuffer(host[b].data(), host[b].size()));
+      hostKv.push_back(cache->registerBuffer(host[b].data(), host[b].size()));
     }
 
     hipCheck(hipStreamCreate(&stream));
@@ -115,7 +115,7 @@ struct Rig {
 
     for (size_t j = 0; j < kBatch; ++j) {
       fillPattern(host[0].span(), seed + j);
-      if (!cache.put(key(j), hostKv[0]))
+      if (!cache->put(key(j), hostKv[0]))
         throw std::runtime_error("preload put failed");
     }
   }
@@ -135,14 +135,14 @@ struct Rig {
 static bool getDirect(Rig &r) {
   bool ok = true;
   for (size_t j = 0; j < kBatch; ++j)
-    ok = r.cache.get(key(j), r.gpuKv[j]) && ok;
+    ok = r.cache->get(key(j), r.gpuKv[j]) && ok;
   return ok;
 }
 
 static bool getBounce(Rig &r) {
   bool ok = true;
   for (size_t j = 0; j < kBatch; ++j) {
-    ok = r.cache.get(key(j), r.hostKv[0]) && ok;
+    ok = r.cache->get(key(j), r.hostKv[0]) && ok;
     hipCheck(hipMemcpy(r.gpu[j].data(), r.host[0].data(), r.blockBytes,
                        hipMemcpyHostToDevice));
   }
@@ -156,7 +156,7 @@ static bool getPipelined(Rig &r) {
   for (size_t j = 0; j < kBatch; ++j) {
     const size_t b = j % 2;
     hipCheck(hipEventSynchronize(r.copied[b])); // block j - 2 has left host[b]
-    ok = r.cache.get(key(j), r.hostKv[b]) && ok;
+    ok = r.cache->get(key(j), r.hostKv[b]) && ok;
     hipCheck(hipMemcpyAsync(r.gpu[j].data(), r.host[b].data(), r.blockBytes,
                             hipMemcpyHostToDevice, r.stream));
     hipCheck(hipEventRecord(r.copied[b], r.stream));
@@ -171,7 +171,7 @@ static bool getPipelined(Rig &r) {
 static bool putDirect(Rig &r) {
   bool ok = true;
   for (size_t j = 0; j < kBatch; ++j)
-    ok = r.cache.put(key(j), r.gpuKv[j]) && ok;
+    ok = r.cache->put(key(j), r.gpuKv[j]) && ok;
   return ok;
 }
 
@@ -180,7 +180,7 @@ static bool putBounce(Rig &r) {
   for (size_t j = 0; j < kBatch; ++j) {
     hipCheck(hipMemcpy(r.host[0].data(), r.gpu[j].data(), r.blockBytes,
                        hipMemcpyDeviceToHost));
-    ok = r.cache.put(key(j), r.hostKv[0]) && ok;
+    ok = r.cache->put(key(j), r.hostKv[0]) && ok;
   }
   return ok;
 }
@@ -199,7 +199,7 @@ static bool putPipelined(Rig &r) {
     if (j + 1 < kBatch)
       stage(j + 1); // its buffer is free: put(j - 1) has returned
     hipCheck(hipEventSynchronize(r.copied[j % 2]));
-    ok = r.cache.put(key(j), r.hostKv[j % 2]) && ok;
+    ok = r.cache->put(key(j), r.hostKv[j % 2]) && ok;
   }
   return ok;
 }
@@ -245,7 +245,7 @@ static std::string checkPut(Rig &r, Batch batch) {
   if (!batch(r))
     return "a cache operation failed";
   for (size_t j = 0; j < kBatch; ++j) {
-    if (!r.cache.get(key(j), r.hostKv[0]))
+    if (!r.cache->get(key(j), r.hostKv[0]))
       return "reading back key " + std::to_string(key(j)) + " failed";
     if (std::string err = mismatch(r.host[0].span(), r.seed + j); !err.empty())
       return "key " + std::to_string(key(j)) + ": " + err;

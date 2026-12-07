@@ -10,6 +10,7 @@
 #include <coyote/cThread.hpp>
 #include <cstring>
 #include <linux/mman.h>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -50,6 +51,7 @@ private:
   void *hmem_;
   std::shared_ptr<detail::KvBufferRegistry> registry_;
   std::optional<detail::FileLock> ownerLock_{std::nullopt};
+  mutable detail::OpLock opLock_;
 
 private:
   void startOperation(Key key, Operations op,
@@ -97,11 +99,11 @@ private:
 
   explicit KvCache(std::unique_ptr<coyote::cThread> thread, size_t cacheBytes,
                    uint32_t blockBytes, void *hmem, bool owned,
-                   std::optional<detail::FileLock> ownerLock)
+                   std::optional<detail::FileLock> ownerLock, int32_t vfid)
       : thread_{std::move(thread)}, blockBytes_{blockBytes},
         cacheBytes_{cacheBytes}, hmem_{hmem},
         registry_{std::make_shared<detail::KvBufferRegistry>(thread_.get())},
-        ownerLock_{std::move(ownerLock)} {
+        ownerLock_{std::move(ownerLock)}, opLock_{vfid, kFpgaDevice} {
     if (owned) {
       assert(ownerLock_.has_value());
       if (!clear())
@@ -111,7 +113,10 @@ private:
   }
 
 public:
-  static KvCache owned(int32_t vfid, size_t cacheBytes, uint32_t blockBytes) {
+  // pinGranularity: cycles per pin tick; a lease lasts 32 ticks
+  static std::unique_ptr<KvCache>
+  owned(int32_t vfid, size_t cacheBytes, uint32_t blockBytes,
+        uint64_t pinGranularity = kPinGranularity) {
     if (blockBytes == 0 || blockBytes % (64 * kCardChannels) != 0 ||
         blockBytes >= (1ULL << kMaxBlockBytesBits)) {
       throw std::invalid_argument("Block bytes must be > 0, a multiple of 64 * "
@@ -140,14 +145,16 @@ public:
     setCsr(*thread, Registers::BlockBytes, blockBytes);
     setCsr(*thread, Registers::NumSets, sets);
 
-    setCsr(*thread, Registers::PinGranularity, kPinGranularity);
+    setCsr(*thread, Registers::PinGranularity, pinGranularity);
 
-    return KvCache{std::move(thread),   cacheBytes, blockBytes, hmem, true,
-                   std::move(ownerLock)};
+    // new: make_unique cannot reach the private constructor
+    return std::unique_ptr<KvCache>{new KvCache{std::move(thread), cacheBytes,
+                                                blockBytes, hmem, true,
+                                                std::move(ownerLock), vfid}};
   }
 
-  static KvCache attach(int32_t vfid,
-                        std::optional<uint32_t> blockBytesOpt = std::nullopt) {
+  static std::unique_ptr<KvCache>
+  attach(int32_t vfid, std::optional<uint32_t> blockBytesOpt = std::nullopt) {
     if (!detail::FileLock::ownerReady(vfid, kFpgaDevice)) {
       throw std::runtime_error("There is no ready KvCache owner");
     }
@@ -157,23 +164,18 @@ public:
     uint32_t blockBytes =
         blockBytesOpt.value_or(detail::getCsr(*thread, Registers::BlockBytes));
 
-    return KvCache(std::move(thread), 0, blockBytes, nullptr, false,
-                   std::nullopt);
+    return std::unique_ptr<KvCache>{new KvCache{std::move(thread), 0,
+                                                blockBytes, nullptr, false,
+                                                std::nullopt, vfid}};
   }
 
   KvCache(const KvCache &) = delete;
   KvCache &operator=(const KvCache &) = delete;
-  KvCache(KvCache &&other) noexcept
-      : thread_{std::move(other.thread_)}, blockBytes_{other.blockBytes_},
-        cacheBytes_{other.cacheBytes_},
-        hmem_{std::exchange(other.hmem_, nullptr)},
-        registry_{std::move(other.registry_)},
-        ownerLock_{std::exchange(other.ownerLock_, std::nullopt)} {}
+  // Not movable: owned() and attach() hand out a std::unique_ptr
+  KvCache(KvCache &&) = delete;
   KvCache &operator=(KvCache &&) = delete;
 
   ~KvCache() {
-    if (!registry_) // moved-from
-      return;
     registry_->close();
     if (hmem_ != nullptr) {
       for (size_t off = 0; off < cacheBytes_; off += kMapChunk)
@@ -190,6 +192,7 @@ public:
 
   bool exists(Key key, bool pin = false) const {
     // std::cerr << "exists(" << key << ")" << std::endl;
+    std::lock_guard lock{opLock_};
     startOperation(key, Operations::Exists,
                    detail::RequestMetadata{.pin = pin});
     return waitWhile(Status::Busy) == Status::Ok;
@@ -197,6 +200,7 @@ public:
 
   bool remove(Key key) {
     // std::cerr << "remove(" << key << ")" << std::endl;
+    std::lock_guard lock{opLock_};
     startOperation(key, Operations::Remove);
     return waitWhile(Status::Busy) == Status::Ok;
   }
@@ -221,6 +225,7 @@ public:
   bool put(Key key, const KvBuffer &buf) {
     checkBuffer(buf);
     // std::cerr << "put(" << key << ")" << std::endl;
+    std::lock_guard lock{opLock_};
     startOperation(key, Operations::Put);
     Status first = waitWhile(Status::Busy);
     if (first == Status::Full)
@@ -262,6 +267,7 @@ public:
   bool get(Key key, const KvBuffer &buffer) {
     checkBuffer(buffer);
     // std::cerr << "get(" << key << ")" << std::endl;
+    std::lock_guard lock{opLock_};
     thread_->clearCompleted();
     startOperation(key, Operations::Get);
     if (waitWhile(Status::Busy) == Status::Miss)
@@ -277,6 +283,7 @@ public:
 
   bool clear() {
     std::cerr << "clear()" << std::endl;
+    std::lock_guard lock{opLock_};
     setCsr(*thread_, Registers::Control, Operations::Clear);
     return waitWhile(Status::Busy) == Status::Ok;
   }

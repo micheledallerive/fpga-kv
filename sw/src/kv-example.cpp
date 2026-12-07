@@ -38,21 +38,21 @@ struct Markers {
 
 struct TestCache {
   // Initialized top to bottom: buffers must exist before they're registered.
-  KvCache cache = KvCache::owned(0, kCacheSize, kBlockSize);
+  std::unique_ptr<KvCache> cache = KvCache::owned(0, kCacheSize, kBlockSize);
   TestBuffer in = makeBuffer(), out = makeBuffer();
-  KvBuffer inKv = cache.registerBuffer(in.data(), in.size());
-  KvBuffer outKv = cache.registerBuffer(out.data(), out.size());
+  KvBuffer inKv = cache->registerBuffer(in.data(), in.size());
+  KvBuffer outKv = cache->registerBuffer(out.data(), out.size());
 
   bool insert(Key key, uint32_t head, uint32_t tail) {
     zero(in.data(), kBlockSize);
     copy(in.data(), &head, sizeof(head));
     copy(in.data() + kBlockSize - sizeof(tail), &tail, sizeof(tail));
-    return cache.put(key, inKv);
+    return cache->put(key, inKv);
   }
 
   std::optional<Markers> get(Key key) {
     zero(out.data(), kBlockSize);
-    if (!cache.get(key, outKv))
+    if (!cache->get(key, outKv))
       return std::nullopt;
     Markers m;
     copy(&m.head, out.data(), sizeof(m.head));
@@ -71,7 +71,7 @@ static void printGet(TestCache &kv, Key key) {
 
 int main() {
   TestCache kv;
-  auto &cache = kv.cache;
+  auto &cache = *kv.cache;
   std::cout << std::boolalpha;
 
   std::cout << "exists(67)=" << cache.exists(67) << std::endl;

@@ -17,8 +17,9 @@ inline constexpr size_t kMaxBlockBytesBits = 28;
 // Software definitions //
 //////////////////////////
 
-// 250k / 250MHz = 1ms, lease lasts 32 pin ticks = 32 ms
-inline constexpr size_t kPinGranularity = 250'000;
+// Default for KvCache::owned. A lease lasts 32 pin ticks: 5 s / 32 = 156.25 ms
+// per tick = 39'062'500 cycles at 250 MHz
+inline constexpr size_t kPinGranularity = 39'062'500;
 
 namespace detail {
 

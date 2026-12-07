@@ -34,9 +34,12 @@ static constexpr size_t kSets =
 static constexpr uint64_t kMult = 0x9E3779B97F4A7C15ull;
 static_assert(kAssoc == 32, "NRU bits are modelled as uint32_t");
 
-// kv_pin_counter: one tick every kPinGranularity + 1 cycles at 250 MHz (4 ns)
+// 1 ms pin ticks (32 ms leases): waitTicks(80) sleeps 80 ms, not 12.5 s
+static constexpr uint64_t kTestPinGranularity = 250'000;
+// kv_pin_counter: one tick every kTestPinGranularity + 1 cycles at 250 MHz
+// (4 ns)
 static constexpr auto kTick =
-    std::chrono::nanoseconds((kPinGranularity + 1) * 4);
+    std::chrono::nanoseconds((kTestPinGranularity + 1) * 4);
 // kv_defs: a lease lives through tick (pin + KV_CACHE_PIN_DURATION = 32), and
 // lease_exp has 6 bits, so it wraps every 64 ticks.
 // Expired, before the wrap:
@@ -69,9 +72,10 @@ static Value makeValue(Key key, uint32_t version) {
 }
 
 static KvCache &cache() {
-  static KvCache c =
-      KvCache::owned(0, kCacheBytes, kBlockBytes); // one cThread for the whole process
-  return c;
+  static std::unique_ptr<KvCache> c =
+      KvCache::owned(0, kCacheBytes, kBlockBytes,
+                     kTestPinGranularity); // one cThread for the whole process
+  return *c;
 }
 
 // Registered buffers, reused by every operation: one per request of the

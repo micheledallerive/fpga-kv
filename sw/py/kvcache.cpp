@@ -37,7 +37,11 @@ PYBIND11_MODULE(kvcache, m) {
 
   py::class_<KvCache>(m, "KvCache")
       .def(py::init(&kvcache::KvCache::owned), py::arg("vfid"),
-           py::arg("cache_bytes"), py::arg("block_bytes"))
+           py::arg("cache_bytes"), py::arg("block_bytes"),
+           py::arg("pin_granularity") = kPinGranularity)
+      // Second handle to the cache another process (or object) owns
+      .def_static("attach", &kvcache::KvCache::attach, py::arg("vfid"),
+                  py::arg("block_bytes") = py::none())
       // Host memory exposing the buffer protocol (numpy, memoryview). The
       // KvBuffer keeps the Python object alive.
       .def(
