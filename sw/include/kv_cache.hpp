@@ -164,9 +164,8 @@ public:
     uint32_t blockBytes =
         blockBytesOpt.value_or(detail::getCsr(*thread, Registers::BlockBytes));
 
-    return std::unique_ptr<KvCache>{new KvCache{std::move(thread), 0,
-                                                blockBytes, nullptr, false,
-                                                std::nullopt, vfid}};
+    return std::unique_ptr<KvCache>{new KvCache{
+        std::move(thread), 0, blockBytes, nullptr, false, std::nullopt, vfid}};
   }
 
   KvCache(const KvCache &) = delete;
