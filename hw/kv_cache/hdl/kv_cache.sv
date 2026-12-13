@@ -6,7 +6,6 @@ module kv_cache (
     input  logic         aresetn,
 
     input  logic [VADDR_BITS-1:0] mem_addr,
-    input  logic [PID_BITS-1:0] tid,
     input  logic [BLOCK_BYTES_BITS-1:0] block_bytes,
     input  logic [KV_CACHE_MAX_SETS_BITS:0] num_sets,
     input  logic [63:0] pin_granularity,
@@ -18,15 +17,8 @@ module kv_cache (
     metaIntf.s kv_req, // STYPE `kv_req_t`
     metaIntf.m cpl_res,
 
-    metaIntf.m sq_rd,
-    metaIntf.m sq_wr,
-    metaIntf.s cq_rd,
-    metaIntf.s cq_wr,
-
-    AXI4SR.s axis_host_recv,
-    AXI4SR.m axis_host_send,
-    AXI4SR.s axis_card_recv[N_CARD_AXI],
-    AXI4SR.m axis_card_send[N_CARD_AXI]
+    metaIntf.m dma_cmd,
+    input logic dma_done
 );
 
 kv_req_desc_t req_desc_C;
@@ -50,7 +42,7 @@ typedef enum logic [3:0] {
   S_HASH,        // kv_hash: in_valid pulse, wait out_valid -> set
   S_LOOKUP,      // kv_index: lookup_valid pulse, wait lookup_done
   S_DECIDE,      // choose the next step from op, hit and has_free
-  S_STORE,       // kv_store: one 1 KiB HBM read or write, wait done
+  S_STORE,       // one 1 KiB HBM read or write, wait done
   S_INDEX_WR,    // kv_index: wr_valid pulse (1 cycle)
   S_CLEAR,       // kv_index: clr_valid pulse
   S_CLEAR_WAIT,  // wait ready
@@ -98,36 +90,6 @@ kv_index cache_ram_index (
   .wr (index_wr)
 );
 
-logic store_valid;
-logic store_write;
-logic [VADDR_BITS-1:0] store_vaddr;
-
-logic store_ready;
-logic store_done;
-
-kv_store cache_hbm_store (
-  .aclk (aclk),
-  .aresetn (aresetn),
-
-  .valid (store_valid),
-  .ready (store_ready),
-  .write (store_write),
-  .done (store_done),
-  .vaddr (store_vaddr),
-  .tid (tid),
-
-  .block_bytes (block_bytes),
-
-  .sq_rd,
-  .sq_wr,
-  .cq_rd,
-  .cq_wr,
-  .axis_host_recv,
-  .axis_host_send,
-  .axis_card_recv,
-  .axis_card_send
-);
-
 logic hash_in_valid;
 logic hash_out_valid;
 
@@ -156,7 +118,8 @@ always_ff @(posedge aclk) begin
     cpl_res.valid <= 1'b0;
     hash_in_valid <= 1'b0;
     index_wr.valid <= 1'b0;
-    store_valid <= 1'b0;
+    dma_cmd.valid <= 1'b0;
+    dma_cmd.data <= 1'b0;
     clr_valid <= 1'b0;
     admin_pending <= 1'b0;
     admin_op_C <= kv_admin_op_t'(0);
@@ -214,10 +177,13 @@ always_ff @(posedge aclk) begin
               cpl_req_C.status <= ST_MISS;
               state <= S_SUBMIT_CPL;
             end else begin
-              store_write <= 1'b0;
+              dma_cmd.data.op <= DMA_CARD_TO_HOST;
+              dma_cmd.data.host_vaddr <= req_desc_C.addr;
+              dma_cmd.data.host_pid <= req_ctid_C;
+              dma_cmd.data.arg.card.vaddr <= `KV_SLOT_VADDR(index_lookup_rsp.data.hit_assoc);
+              dma_cmd.valid <= 1'b1;
+
               index_wr.data.assoc <= index_lookup_rsp.data.hit_assoc;
-              store_vaddr <= `KV_SLOT_VADDR(index_lookup_rsp.data.hit_assoc);
-              store_valid <= 1'b1;
               state <= S_STORE;
             end
           end
@@ -226,10 +192,14 @@ always_ff @(posedge aclk) begin
               cpl_req_C.status <= ST_FULL;
               state <= S_SUBMIT_CPL;
             end else begin
+              dma_cmd.data.op <= DMA_HOST_TO_CARD;
+              dma_cmd.data.host_vaddr <= req_desc_C.addr;
+              dma_cmd.data.host_pid <= req_ctid_C;
+              dma_cmd.data.arg.card.vaddr <= `KV_SLOT_VADDR(put_assoc);
+              dma_cmd.valid <= 1'b1;
+
               index_wr.data.assoc <= put_assoc;
-              store_vaddr <= `KV_SLOT_VADDR(put_assoc);
-              store_write <= 1'b1;
-              store_valid <= 1'b1;
+
               state <= S_STORE;
             end
           end
@@ -240,11 +210,11 @@ always_ff @(posedge aclk) begin
         endcase
       end
       S_STORE: begin
-        if (store_valid && store_ready) begin
-          store_valid <= 1'b0;
+        if (dma_cmd.valid && dma_cmd.ready) begin
+          dma_cmd.valid <= 1'b0;
         end
-        if (store_done) begin
-          if (store_write) begin
+        if (dma_done) begin
+          if (req_desc_C.op == OP_PUT) begin
             index_wr.data.entry_valid <= 1'b1;
             index_wr.valid <= 1'b1;
             state <= S_INDEX_WR;

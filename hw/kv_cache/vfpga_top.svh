@@ -59,20 +59,26 @@ kv_queues submission_queues (
     .req     (current_request)
 );
 
-metaIntf #(.STYPE(req_t)) cache_sq_wr (.aclk(aclk), .aresetn(aresetn));
-metaIntf #(.STYPE(req_t)) cpl_sq_wr   (.aclk(aclk), .aresetn(aresetn));
-AXI4SR cache_host_send (.aclk(aclk), .aresetn(aresetn));
-AXI4SR cpl_host_send   (.aclk(aclk), .aresetn(aresetn));
+metaIntf #(.STYPE(kv_dma_cmd_t)) dma_cmd[KV_DMA_NUM_PORTS] (.aclk, .aresetn);
+logic [KV_DMA_NUM_PORTS-1:0] dma_done;
 
-kv_host_send_mux send_mux (
-    .aclk           (aclk),
-    .aresetn        (aresetn),
-    .cache_sq_wr    (cache_sq_wr),
-    .cpl_sq_wr      (cpl_sq_wr),
-    .sq_wr          (sq_wr),
-    .cache_host_send(cache_host_send),
-    .cpl_host_send  (cpl_host_send),
-    .axis_host_send (axis_host_send[0])
+kv_dma_adapter #(
+    .NUM_PORTS(KV_DMA_NUM_PORTS)
+ ) kv_dma_adapter (
+    .aclk          (aclk),
+    .aresetn       (aresetn),
+    .cmd           (dma_cmd),
+    .done          (dma_done),
+    .tid           (tid),
+    .block_bytes   (block_bytes),
+    .sq_rd         (sq_rd),
+    .sq_wr         (sq_wr),
+    .cq_rd         (cq_rd),
+    .cq_wr         (cq_wr),
+    .axis_host_recv(axis_host_recv[0]),
+    .axis_host_send(axis_host_send[0]),
+    .axis_card_recv(axis_card_recv),
+    .axis_card_send(axis_card_send)
 );
 
 metaIntf #(
@@ -87,7 +93,6 @@ kv_cache inst_cache (
     .aclk        (aclk),
     .aresetn     (aresetn),
     .mem_addr    (mem_addr),
-    .tid         (tid),
     .block_bytes (block_bytes),
     .num_sets    (num_sets),
     .pin_granularity (pin_granularity),
@@ -96,14 +101,8 @@ kv_cache inst_cache (
     .admin_cmd_status,
     .kv_req (current_request),
     .cpl_res(cpl_strm),
-    .sq_rd (sq_rd),
-    .sq_wr (cache_sq_wr),
-    .cq_rd (cq_rd),
-    .cq_wr (cq_wr),
-    .axis_host_recv (axis_host_recv[0]),
-    .axis_host_send (cache_host_send),
-    .axis_card_recv (axis_card_recv),
-    .axis_card_send (axis_card_send)
+    .dma_cmd(dma_cmd[KV_DMA_PORT_CACHE]),
+    .dma_done(dma_done[KV_DMA_PORT_CACHE])
 );
 
 kv_cpl_writer cpl_writer (
@@ -114,8 +113,7 @@ kv_cpl_writer cpl_writer (
     .cq_size_bits  (cq_size_bits),
     .queue_ctid    (queue_ctid),
     .cq_reset      (cq_reset),
-    .sq_wr         (cpl_sq_wr),
-    .axis_host_send(cpl_host_send)
+    .dma_cmd(dma_cmd[KV_DMA_PORT_CQ])
 );
 
 // Unused ports

@@ -93,4 +93,23 @@ package kvDefs;
     logic [31:0] reserved;
   } kv_cpl_t;
 
+  typedef enum logic [1:0] { DMA_HOST_TO_CARD, DMA_CARD_TO_HOST, DMA_INLINE_TO_HOST } kv_dma_op_t;
+
+  localparam integer KV_DMA_NUM_PORTS = 2;
+  localparam integer KV_DMA_PORT_CQ = 0;
+  localparam integer KV_DMA_PORT_CACHE = 1;
+
+  typedef struct packed {
+    kv_dma_op_t op;
+    logic [VADDR_BITS-1:0] host_vaddr;
+    logic [PID_BITS-1:0] host_pid;
+    union packed {
+      logic [63:0] inline_data;
+      struct packed {
+        logic [63-VADDR_BITS:0] pad;
+        logic [VADDR_BITS-1:0] vaddr;
+      } card;
+    } arg;
+  } kv_dma_cmd_t;
+
 endpackage

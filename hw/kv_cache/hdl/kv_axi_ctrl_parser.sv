@@ -153,17 +153,17 @@ always_comb begin
   admin_cmd_op = kv_admin_op_t'(registers[REG_ADMIN_CTRL][0:0]);
 
   for (int i = 0; i < KV_NUM_SQS; ++i) begin
-    cq_base[i] = queue_register(i, REG_Q_CQBASE)[VADDR_BITS-1:0];
-    cq_size_bits[i] = queue_register(i, REG_Q_CQSIZELOG2)[4:0];
-    queue_ctid[i] = queue_register(i, REG_Q_CTID)[PID_BITS-1:0];
+    cq_base[i] = VADDR_BITS'(queue_register(i, REG_Q_CQBASE));
+    cq_size_bits[i] = 5'(queue_register(i, REG_Q_CQSIZELOG2));
+    queue_ctid[i] = PID_BITS'(queue_register(i, REG_Q_CTID));
   end
 
   kv_request.qid = request_qid;
   kv_request.ctid = queue_ctid[request_qid];
-  kv_request.desc.op = kv_op_t'(queue_register(request_qid, REG_Q_REQ_CMD)[2:0]);
+  kv_request.desc.op = kv_op_t'(3'(queue_register(request_qid, REG_Q_REQ_CMD)));
   kv_request.desc.key = kv_key_t'(queue_register(request_qid, REG_Q_REQ_KEY));
   kv_request.desc.addr = VADDR_BITS'(queue_register(request_qid, REG_Q_REQ_ADDR));
-  kv_request.desc.req_meta = kv_request_metadata_t'(queue_register(request_qid, REG_Q_REQ_METADATA)[$bits(kv_request_metadata_t)-1:0]);
+  kv_request.desc.req_meta = kv_request_metadata_t'(queue_register(request_qid, REG_Q_REQ_METADATA));
 end
 
 /////////////////////////////////////
