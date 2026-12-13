@@ -1,29 +1,57 @@
 import lynxTypes::*;
 import kvDefs::*;
 
-module kv_ctrl_slave (
+module kv_axi_ctrl_parser (
     input  logic        aclk,
     input  logic        aresetn,
     AXI4L.s             axi_ctrl,
 
-    output logic        cmd_valid,
-    output kv_op_t  cmd_op,
-    output kv_key_t cmd_key,
+    // Configuration
     output logic [VADDR_BITS-1:0] mem_addr,
     output logic [PID_BITS-1:0] tid,
     output logic [BLOCK_BYTES_BITS-1:0] block_bytes,
     output logic [KV_CACHE_MAX_SETS_BITS:0] num_sets,
-    output logic [63:0] pin_granularity,
-    output kv_request_metadata_t req_metadata,
+    output logic [63:0]  pin_granularity,
+    
+    // Admin commands (e.g. CLEAR)
+    output logic         admin_cmd_valid,
+    output kv_admin_op_t admin_cmd_op,
+    input  kv_status_t   admin_cmd_status,
 
-    input  kv_status_t  status
-
+    // Queues
+    metaIntf.m req_push[KV_NUM_SQS], // STYPE `kv_req_t`
+    output logic [VADDR_BITS-1:0] cq_base[KV_NUM_SQS], 
+    output logic [4:0] cq_size_bits[KV_NUM_SQS],
+    output logic [KV_NUM_SQS-1:0] cq_reset,
+    output logic [PID_BITS-1:0] queue_ctid[KV_NUM_SQS]
 );
 
 /////////////////////////////////////
 //          CONSTANTS             //
 ///////////////////////////////////
-localparam integer N_REGS = 9;
+
+localparam integer REG_HBM_ADDR = 0;
+localparam integer REG_CTID = 1;
+localparam integer REG_BLOCK_BYTES = 2;
+localparam integer REG_NUM_SETS = 3;
+localparam integer REG_PIN_GRANULARITY = 4; // How many ticks a single "pin period" is
+localparam integer REG_ADMIN_CTRL = 5;
+localparam integer REG_ADMIN_STATUS = 6;
+localparam integer REG_LAST_UNUSED = 7;
+localparam integer REG_GLOBAL_END = 2**$clog2(REG_LAST_UNUSED+1); // Excluded
+
+localparam integer REG_Q_REQ_KEY = 0;
+localparam integer REG_Q_REQ_ADDR = 1;
+localparam integer REG_Q_REQ_CMD = 2;
+localparam integer REG_Q_REQ_METADATA= 3;
+localparam integer REG_Q_CTID = 4;
+localparam integer REG_Q_CQBASE = 5;
+localparam integer REG_Q_CQSIZELOG2 = 6;
+localparam integer REG_Q_LAST_UNUSED = 7;
+localparam integer Q_STRIDE = 8;
+
+localparam integer N_REGS = REG_GLOBAL_END + KV_NUM_SQS * Q_STRIDE;
+
 localparam integer ADDR_MSB = $clog2(N_REGS);
 localparam integer ADDR_LSB = $clog2(AXIL_DATA_BITS/8);
 localparam integer AXI_ADDR_BITS = ADDR_LSB + ADDR_MSB;
@@ -46,32 +74,54 @@ logic aw_en;
 
 logic [N_REGS-1:0][AXIL_DATA_BITS-1:0] registers;
 
+function automatic logic [AXIL_DATA_BITS-1:0] queue_register(input logic [QID_BITS-1:0] qid, input logic [$clog2(N_REGS)-1:0] register);
+  return registers[REG_GLOBAL_END + qid * Q_STRIDE + register];
+endfunction
+
 logic ctrl_reg_wren;
 assign ctrl_reg_wren = axi_wready && axi_ctrl.wvalid && axi_awready && axi_ctrl.awvalid;
 
-localparam integer REG_CTRL = 0;
-localparam integer REG_KEY = 1;
-localparam integer REG_STATUS = 2;
-localparam integer REG_HBM_ADDR = 3;
-localparam integer REG_CTID = 4;
-localparam integer REG_BLOCK_BYTES = 5;
-localparam integer REG_NUM_SETS = 6;
-localparam integer REG_PIN_GRANULARITY = 7; // How many ticks a single "pin period" is
-localparam integer REQ_REQ_METADATA = 8;
+logic request_submit_valid;
+logic [QID_BITS-1:0] request_qid;
+kv_req_t kv_request;
+
+logic [ADDR_MSB-1:0] axi_write_register;
+logic [ADDR_MSB-1:0] axi_read_register;
+assign axi_write_register = axi_awaddr[ADDR_LSB+:ADDR_MSB];
+assign axi_read_register = axi_araddr[ADDR_LSB+:ADDR_MSB];
+
+for (genvar g = 0; g < KV_NUM_SQS; g++) begin : gen_req_push
+  assign req_push[g].valid = request_submit_valid && (request_qid == g);
+  assign req_push[g].data  = kv_request;
+end
 
 // Write register
 always_ff @(posedge aclk) begin
     if (aresetn == 1'b0) begin
       registers <= 0;
-      cmd_valid <= 1'b0;
+      admin_cmd_valid <= 1'b0;
+      request_submit_valid <= 1'b0;
+      cq_reset <= '0;
     end
     else begin
-        cmd_valid <= 1'b0;
-        if (ctrl_reg_wren) begin
-          if (axi_awaddr[ADDR_LSB+:ADDR_MSB] == REG_CTRL) cmd_valid <= 1'b1;
+        request_submit_valid <= 1'b0;
+        admin_cmd_valid <= 1'b0;
+        cq_reset <= '0;
+        if (ctrl_reg_wren && axi_write_register < N_REGS) begin
           for (int i = 0; i < (AXIL_DATA_BITS/8); i++) begin
             if(axi_ctrl.wstrb[i]) begin
-              registers[axi_awaddr[ADDR_LSB+:ADDR_MSB]][(i*8)+:8] <= axi_ctrl.wdata[(i*8)+:8];
+              registers[axi_write_register][(i*8)+:8] <= axi_ctrl.wdata[(i*8)+:8];
+            end
+          end
+          if (axi_write_register < REG_GLOBAL_END) begin
+            if (axi_write_register == REG_ADMIN_CTRL) admin_cmd_valid <= 1'b1;
+          end else begin
+            if (axi_write_register[$clog2(Q_STRIDE)-1:0] == REG_Q_REQ_CMD) begin
+              request_submit_valid <= 1'b1;
+              request_qid <= QID_BITS'((axi_write_register - REG_GLOBAL_END) >> $clog2(Q_STRIDE));
+            end
+            if (axi_write_register[$clog2(Q_STRIDE)-1:0] == REG_Q_CQBASE || axi_write_register[$clog2(Q_STRIDE)-1:0] == REG_Q_CQSIZELOG2) begin
+              cq_reset[QID_BITS'((axi_write_register - REG_GLOBAL_END) >> $clog2(Q_STRIDE))] <= 1'b1;
             end
           end
         end
@@ -86,22 +136,34 @@ always_ff @(posedge aclk) begin
     if (aresetn == 1'b0) begin axi_rdata <= '0; end
     else if (ctrl_reg_rden) begin
         axi_rdata <= '0;
-        if (axi_araddr[ADDR_LSB+:ADDR_MSB] == REG_STATUS)
-            axi_rdata[2:0] <= status;
-        else if (axi_araddr[ADDR_LSB+:ADDR_MSB] < N_REGS)
+        if (axi_read_register == REG_ADMIN_STATUS)
+            axi_rdata[2:0] <= admin_cmd_status;
+        else if (axi_read_register < N_REGS)
             axi_rdata <= registers[axi_araddr[ADDR_LSB+:ADDR_MSB]];
     end
 end
 
 always_comb begin
-  cmd_op = kv_op_t'(registers[REG_CTRL][2:0]);
-  cmd_key = registers[REG_KEY][KEY_BITS-1:0];
   mem_addr = registers[REG_HBM_ADDR][VADDR_BITS-1:0];
   tid = registers[REG_CTID][PID_BITS-1:0];
   block_bytes = registers[REG_BLOCK_BYTES][BLOCK_BYTES_BITS-1:0];
   num_sets = registers[REG_NUM_SETS][KV_CACHE_MAX_SETS_BITS:0];
   pin_granularity = registers[REG_PIN_GRANULARITY];
-  req_metadata = kv_request_metadata_t'(registers[REQ_REQ_METADATA][$bits(kv_request_metadata_t)-1:0]);
+
+  admin_cmd_op = kv_admin_op_t'(registers[REG_ADMIN_CTRL][0:0]);
+
+  for (int i = 0; i < KV_NUM_SQS; ++i) begin
+    cq_base[i] = queue_register(i, REG_Q_CQBASE)[VADDR_BITS-1:0];
+    cq_size_bits[i] = queue_register(i, REG_Q_CQSIZELOG2)[4:0];
+    queue_ctid[i] = queue_register(i, REG_Q_CTID)[PID_BITS-1:0];
+  end
+
+  kv_request.qid = request_qid;
+  kv_request.ctid = queue_ctid[request_qid];
+  kv_request.desc.op = kv_op_t'(queue_register(request_qid, REG_Q_REQ_CMD)[2:0]);
+  kv_request.desc.key = kv_key_t'(queue_register(request_qid, REG_Q_REQ_KEY));
+  kv_request.desc.addr = VADDR_BITS'(queue_register(request_qid, REG_Q_REQ_ADDR));
+  kv_request.desc.req_meta = kv_request_metadata_t'(queue_register(request_qid, REG_Q_REQ_METADATA)[$bits(kv_request_metadata_t)-1:0]);
 end
 
 /////////////////////////////////////

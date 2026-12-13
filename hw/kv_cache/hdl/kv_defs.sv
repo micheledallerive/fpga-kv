@@ -1,11 +1,15 @@
 package kvDefs;
-  import lynxTypes::LEN_BITS;
+  import lynxTypes::LEN_BITS, lynxTypes::VADDR_BITS, lynxTypes::PID_BITS;
 
-  typedef enum logic [2:0] { OP_PUT = 1, OP_GET, OP_EXISTS, OP_REMOVE, OP_CLEAR } kv_op_t;
+  typedef enum logic [2:0] { OP_PUT = 1, OP_GET, OP_EXISTS, OP_REMOVE } kv_op_t;
+  typedef enum logic [0:0] { OP_CLEAR = 1 } kv_admin_op_t;
   typedef enum logic [2:0] { ST_BUSY = 0, ST_OK, ST_FULL, ST_DATA, ST_MISS } kv_status_t;
-  
+
+  localparam integer TAG_BITS = 16;
+
   typedef struct packed {
     logic pin;
+    logic [TAG_BITS-1:0] tag;
   } kv_request_metadata_t;
 
   localparam integer KEY_BITS = 64;
@@ -58,5 +62,35 @@ package kvDefs;
     logic has_evict; // Bc of pinning, there might be no room for eviction
     logic [KV_CACHE_ASSOC_BITS-1:0] evict_assoc;
   } kv_index_lookup_rsp_t;
+
+  localparam integer KV_NUM_SQS = 4;
+  localparam integer QID_BITS = $clog2(KV_NUM_SQS);
+
+  typedef struct packed {
+    kv_request_metadata_t req_meta;
+    kv_op_t op;
+    logic [VADDR_BITS-1:0] addr;
+    kv_key_t key;
+  } kv_req_desc_t;
+
+  typedef struct packed {
+    logic [QID_BITS-1:0] qid;
+    logic [PID_BITS-1:0] ctid;
+    kv_req_desc_t desc;
+  } kv_req_t;
+
+  typedef struct packed {
+    logic [QID_BITS-1:0] qid;
+    logic [TAG_BITS-1:0] tag;
+    kv_status_t status;
+  } kv_cpl_req_t;
+
+  // 64 bit
+  typedef struct packed {
+    logic [TAG_BITS-1:0] tag;
+    logic [7:0] phase;
+    logic [7:0] status;
+    logic [31:0] reserved;
+  } kv_cpl_t;
 
 endpackage
