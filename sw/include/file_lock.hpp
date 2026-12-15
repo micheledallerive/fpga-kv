@@ -13,9 +13,20 @@
 
 namespace kvcache::detail {
 
-inline std::string ownerLockPath(int32_t vfid, uint32_t device) {
+inline std::string lockPath(int32_t vfid, uint32_t device,
+                            const std::string &suffix = "") {
   return "/dev/shm/kvcache_v" + std::to_string(vfid) + "_d" +
-         std::to_string(device);
+         std::to_string(device) + suffix;
+}
+
+inline std::string ownerLockPath(int32_t vfid, uint32_t device) {
+  return lockPath(vfid, device);
+}
+inline std::string opsLockPath(int32_t vfid, uint32_t device) {
+  return lockPath(vfid, device, "_ops");
+}
+inline std::string queueLockPath(int32_t vfid, uint32_t device, int qid) {
+  return lockPath(vfid, device, "_q" + std::to_string(qid));
 }
 
 class FileLock {
@@ -23,11 +34,14 @@ private:
   using PidFile = std::unique_ptr<pidfh, decltype(&pidfile_remove)>;
   PidFile pidFile_;
 
-  explicit FileLock(PidFile pidFile) : pidFile_{std::move(pidFile)} {}
+  explicit FileLock(PidFile pidFile, bool ready = false)
+      : pidFile_{std::move(pidFile)} {
+    if (ready)
+      markReady();
+  }
 
 public:
-  static FileLock acquire(int32_t vfid, uint32_t device) {
-    const auto path = ownerLockPath(vfid, device);
+  static FileLock acquire(const std::string &path, bool ready = false) {
     pid_t other;
     PidFile pidfile{pidfile_open(path.c_str(), 0644, &other), &pidfile_remove};
     if (!pidfile) {
@@ -36,7 +50,7 @@ public:
                                  std::to_string(other));
       throw std::system_error(errno, std::generic_category(), "pidfile_open");
     }
-    return FileLock{std::move(pidfile)};
+    return FileLock{std::move(pidfile), ready};
   }
 
   void markReady() {
@@ -44,8 +58,7 @@ public:
       throw std::system_error(errno, std::generic_category(), "pidfile_write");
   }
 
-  static bool ownerReady(int32_t vfid, uint32_t device) {
-    const auto path = ownerLockPath(vfid, device);
+  static bool isReady(const std::string &path) {
     pid_t pid;
     pidfh *pfh = pidfile_open(path.c_str(), 0644, &pid);
     if (pfh != nullptr) { // nobody holds it: no owner
@@ -64,23 +77,22 @@ public:
 // other KvCache objects in this or other processes, and the kernel drops it
 // when the process dies. It does not exclude threads that share this object's
 // descriptor: the mutex does.
-class OpLock {
+class Flock {
 private:
   int fd_{-1};
   std::mutex mutex_;
 
 public:
-  OpLock(int32_t vfid, uint32_t device) {
-    const auto path = ownerLockPath(vfid, device) + "_ops";
+  Flock(const std::string &path) {
     fd_ = ::open(path.c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, 0644);
     if (fd_ < 0)
       throw std::system_error(errno, std::generic_category(), "open " + path);
   }
 
-  OpLock(const OpLock &) = delete;
-  OpLock &operator=(const OpLock &) = delete;
+  Flock(const Flock &) = delete;
+  Flock &operator=(const Flock &) = delete;
 
-  ~OpLock() { ::close(fd_); }
+  ~Flock() { ::close(fd_); }
 
   // BasicLockable, for std::lock_guard
   void lock() {
