@@ -44,6 +44,7 @@ private:
   bool owned_;
 
   mutable detail::KvQueue queue_;
+  mutable std::mutex mutex_;
 
 private:
   // Throws if buf is not registered with this cache (or was moved from) or is
@@ -85,6 +86,8 @@ private:
 
   template <typename T, typename Fn>
   std::vector<bool> doMany(const std::vector<T> &requests, Fn &&fn) const {
+    std::lock_guard guard{mutex_};
+
     std::vector<detail::KvQueue::SubmissionRequest> submitRequests;
     submitRequests.reserve(requests.size());
 
@@ -102,6 +105,8 @@ private:
   }
 
   bool doOne(const detail::KvQueue::SubmissionRequest &req) const {
+    std::lock_guard guard{mutex_};
+
     const auto tag_opt = queue_.submit(req);
     if (!tag_opt.has_value())
       return false;
@@ -192,6 +197,8 @@ public:
   };
 
   std::vector<bool> get_many(const std::vector<GetRequest> &requests) {
+    for (const auto &req : requests)
+      checkBuffer(*req.buffer);
     return doMany(
         requests,
         [](const GetRequest &req) -> detail::KvQueue::SubmissionRequest {
@@ -203,6 +210,7 @@ public:
   }
 
   bool get(const Key key, const KvBuffer &buffer) {
+    checkBuffer(buffer);
     return doOne(detail::KvQueue::SubmissionRequest{
         detail::Command::Get, key, buffer.asSpan().data(), false});
   }
@@ -210,24 +218,26 @@ public:
   struct PutRequest {
     Key key;
     const KvBuffer *buffer;
-    bool pin;
   };
   std::vector<bool> put_many(const std::vector<PutRequest> &requests) {
+    for (const auto &req : requests)
+      checkBuffer(*req.buffer);
     return doMany(
         requests,
         [](const PutRequest &req) -> detail::KvQueue::SubmissionRequest {
           return {.cmd = detail::Command::Put,
                   .key = req.key,
                   .vaddr = req.buffer->asSpan().data(),
-                  .pin = req.pin};
+                  .pin = false};
         });
   }
   bool put(const Key key, const KvBuffer &buffer) {
+    checkBuffer(buffer);
     return doOne(detail::KvQueue::SubmissionRequest{
         detail::Command::Put, key, buffer.asSpan().data(), false});
   }
 
-  bool exists(const Key key, bool pin = true) {
+  bool exists(const Key key, bool pin = false) {
     return doOne(detail::KvQueue::SubmissionRequest{detail::Command::Exists,
                                                     key, nullptr, pin});
   }
@@ -237,6 +247,8 @@ public:
   }
 
   bool clear() const {
+    std::lock_guard guard{mutex_};
+
     if (!owned_)
       throw std::invalid_argument(
           "Clear cannot be called on a non-owner KvCache");

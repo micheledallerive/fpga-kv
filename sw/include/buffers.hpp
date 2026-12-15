@@ -138,7 +138,8 @@ private:
 
 class FpgaBuffer : public Buffer {
 public:
-  explicit FpgaBuffer(coyote::cThread *thread, size_t size) : thread_{thread} {
+  explicit FpgaBuffer(coyote::cThread *thread, size_t size)
+      : thread_{thread}, size_{size} {
     void *mem =
         mmap(nullptr, size, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);

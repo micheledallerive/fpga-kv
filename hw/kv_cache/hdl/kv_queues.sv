@@ -22,16 +22,14 @@ for (genvar i = 0; i < KV_NUM_SQS; ++i) begin : gen_queues
   );
 end
 
-meta_arbiter #(
-  .N_ID     (KV_NUM_SQS),
-  .N_ID_BITS(QID_BITS),
+kv_arbiter #(
+  .N_ID (KV_NUM_SQS),
   .DATA_BITS($bits(kv_req_t))
  ) queue_rr_arbiter (
-  .aclk   (aclk),
-  .aresetn(aresetn),
-  .s_meta (req_q),
-  .m_meta (req),
-  .id_out ()
+   .aclk,
+   .aresetn,
+   .req_q,
+   .req
 );
 
 endmodule

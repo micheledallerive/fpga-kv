@@ -59,10 +59,17 @@ enum class QueueRegister : uint8_t {
 };
 
 struct RequestMetadata {
-  uint16_t pin : 1;
-  uint16_t tag : 15;
+  uint16_t tag;
+  bool pin;
+
+  static RequestMetadata decode(uint64_t value) {
+    return RequestMetadata{.tag = static_cast<uint16_t>(value & 0xFFFF),
+                           .pin = static_cast<bool>((value >> 16) & 1)};
+  }
+  uint64_t encode() const {
+    return (static_cast<uint64_t>(pin) << 16) | static_cast<uint64_t>(tag);
+  }
 };
-static_assert(sizeof(RequestMetadata) == sizeof(uint16_t));
 
 enum class AdminOperation : uint32_t { Clear = 1 };
 

@@ -107,7 +107,7 @@ always_ff @(posedge aclk) begin
         request_submit_valid <= 1'b0;
         admin_cmd_valid <= 1'b0;
         cq_reset <= '0;
-        if (ctrl_reg_wren && axi_write_register < N_REGS) begin
+        if (ctrl_reg_wren && axi_write_register < N_REGS && (|axi_ctrl.wstrb)) begin
           for (int i = 0; i < (AXIL_DATA_BITS/8); i++) begin
             if(axi_ctrl.wstrb[i]) begin
               registers[axi_write_register][(i*8)+:8] <= axi_ctrl.wdata[(i*8)+:8];

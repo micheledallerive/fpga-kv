@@ -41,7 +41,7 @@ private:
   int qid_;
   FileLock lock_;
   coyote::cThread *thread_;
-  FpgaBuffer cqbuf_;
+  HostBuffer cqbuf_;
 
   // Completion tracking
   size_t head_{0};
@@ -54,7 +54,8 @@ private:
 
   KvQueue(int qid, FileLock lock, coyote::cThread *thread)
       : qid_{qid}, lock_{std::move(lock)}, thread_{thread},
-        cqbuf_{thread, kCQBufferBytes} {
+        cqbuf_{kCQBufferBytes} {
+    thread_->userMap(cqbuf_.data(), cqbuf_.size(), -1, true);
     setCsr(*thread, getRegister(QueueRegister::Ctid), thread_->getCtid());
     setCsr(*thread, getRegister(QueueRegister::CqBase),
            reinterpret_cast<uintptr_t>(cqbuf_.data()));
@@ -63,6 +64,17 @@ private:
 
 public:
   KvQueue(KvQueue &&other) noexcept = default;
+
+  ~KvQueue() noexcept {
+    if (cqbuf_.data() != nullptr) {
+      try {
+        thread_->userUnmap(cqbuf_.data());
+      } catch (const std::exception &e) {
+        std::cerr << "CQ unmap failed: " << e.what() << '\n';
+      }
+    }
+  }
+
   template <typename... Args>
   static std::optional<KvQueue> tryAcquire(int32_t vfid, uint32_t device,
                                            int qid, Args &&...args) {
@@ -96,8 +108,7 @@ public:
     setCsr(*thread_, getRegister(QueueRegister::Key), key);
     setCsr(*thread_, getRegister(QueueRegister::Addr),
            reinterpret_cast<uintptr_t>(vaddr));
-    setCsr(*thread_, getRegister(QueueRegister::Metadata),
-           std::bit_cast<uint16_t>(metadata));
+    setCsr(*thread_, getRegister(QueueRegister::Metadata), metadata.encode());
     setCsr(*thread_, getRegister(QueueRegister::Cmd), cmd);
     return SubmissionTag{metadata.tag};
   }
@@ -116,6 +127,8 @@ public:
           throw std::runtime_error(
               "Received a completion for a request that was never sent!");
         completions[tag_to_idx[comp.tag]] = comp;
+        tag_to_idx.erase(comp.tag);
+        ++completed;
       }
     };
 
